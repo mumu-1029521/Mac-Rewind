@@ -46,13 +46,33 @@ package struct ClashTraffic: Decodable, Sendable {
     private(set) var tracked = [String: [TrackedConnection]]()
     private(set) var connectionIDs = Set<UUID>()
     private var duplicateIDs = Set<UUID>()
+    private static let diagnosticKey = CodingUserInfoKey(rawValue: "diagnosticBundle")!
+    private var diagnosticBundle: String?
+    private var diagnosticRows = 0
+    private var diagnosticHosts = [UUID: String]()
 
     private enum Keys: String, CodingKey { case connections, id, start, metadata, chains }
     private enum Metadata: String, CodingKey {
-        case network, type, sourceIP, sourcePort, inboundIP, inboundPort, destinationIP, destinationPort, processPath
+        case network, type, sourceIP, sourcePort, inboundIP, inboundPort, destinationIP, destinationPort, processPath, host
+    }
+
+    static func diagnosis(_ data: Data, for target: ClashTarget) throws -> Self {
+        let decoder = JSONDecoder()
+        decoder.userInfo[diagnosticKey] = target.path
+        do { return try decoder.decode(Self.self, from: data) }
+        catch { throw ClashError.invalidResponse }
+    }
+
+    func diagnosticHost(for id: UUID) -> String? {
+        duplicateIDs.contains(id) ? nil : diagnosticHosts[id]
+    }
+
+    func unverifiedCount(for target: ClashTarget) -> Int {
+        diagnosticBundle == target.path ? diagnosticRows - connections(for: target).count : 0
     }
 
     package init(from decoder: Decoder) throws {
+        diagnosticBundle = decoder.userInfo[Self.diagnosticKey] as? String
         let root = try decoder.container(keyedBy: Keys.self)
         if try root.decodeNil(forKey: .connections) { return }
         var connections = try root.nestedUnkeyedContainer(forKey: .connections)
@@ -61,16 +81,25 @@ package struct ClashTraffic: Decodable, Sendable {
             guard let fields = try? entry.container(keyedBy: Keys.self) else { continue }
             let id = try? fields.decode(UUID.self, forKey: .id)
             if let id, !connectionIDs.insert(id).inserted { duplicateIDs.insert(id) }
-            guard let chain = try? fields.decode([String].self, forKey: .chains),
-                  let route = ClashRoute(chain),
-                  let data = try? fields.nestedContainer(keyedBy: Metadata.self, forKey: .metadata) else { continue }
+            guard let data = try? fields.nestedContainer(keyedBy: Metadata.self, forKey: .metadata) else { continue }
             func string(_ key: Metadata) -> String? { try? data.decode(String.self, forKey: key) }
             func port(_ key: Metadata) -> Int? {
                 (try? data.decode(Int.self, forKey: key)) ?? string(key).flatMap(Int.init)
             }
-            guard let network = string(.network)?.uppercased(), network == "TCP" || network == "UDP",
-                  let source = Endpoint(string(.sourceIP), port(.sourcePort)) else { continue }
             let path = string(.processPath) ?? ""
+            if let diagnosticBundle {
+                guard path.hasPrefix(diagnosticBundle + "/Contents/"), !path.hasSuffix("/"), !path.contains("//"),
+                      !path.split(separator: "/").contains(where: { $0 == "." || $0 == ".." }),
+                      path.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil else { continue }
+                diagnosticRows += 1
+            }
+            guard let chain = try? fields.decode([String].self, forKey: .chains), let route = ClashRoute(chain),
+                  let network = string(.network)?.uppercased(), network == "TCP" || network == "UDP",
+                  let source = Endpoint(string(.sourceIP), port(.sourcePort)) else { continue }
+            if diagnosticBundle != nil {
+                guard !route.node.hasPrefix("MacRewind-"),
+                      !chain.dropLast().contains(where: { $0.hasPrefix("MacRewind-") }) else { continue }
+            }
             let bundle = path.range(of: ".app/Contents/").map { String(path[..<$0.lowerBound]) + ".app" }
             if let bundle {
                 byBundle[bundle, default: []].insert(route)
@@ -80,6 +109,10 @@ package struct ClashTraffic: Decodable, Sendable {
                     let selector = chain.last.flatMap { $0.hasPrefix("MacRewind-") ? $0 : nil }
                     tracked[bundle, default: []].append(TrackedConnection(id: id, started: started,
                                                                            route: route, selector: selector))
+                    // Keep the optional host outside the identity used for reconnects.
+                    if diagnosticBundle == bundle, let host = string(.host) {
+                        diagnosticHosts[id] = DomainRule.normalized(host)
+                    }
                 }
             }
 
@@ -122,21 +155,34 @@ package struct ClashTraffic: Decodable, Sendable {
 extension ClashTraffic {
     private init() {}
 
-    static func sample(_ selections: [ClashTarget: ClashSelection], domains: [ClashTarget: [DomainRule]] = [:]) -> Self {
+    static func sample(_ selections: [ClashTarget: ClashSelection], domains: [ClashTarget: [DomainRule]] = [:],
+                       diagnosing: ClashTarget? = nil, simulatedSwitch: Date? = nil) -> Self {
         var traffic = Self()
+        var oldSample = simulatedSwitch
         func add(_ id: String, _ ip: String, _ port: Int, _ peer: String, _ peerPort: Int, index: Int = 0) {
             let selection = selections.first { $0.key.id == id }?.value
             let samples = DomainActivity.sample(appID: id, fallback: selection?.current ?? "PASS",
                                                 rules: selection.flatMap { domains[$0.target] } ?? [])
             guard let source = Endpoint(ip, port), samples.indices.contains(index) else { return }
             let sample = samples[index]
+            var route = sample.route
             if let selection {
                 let bundle = selection.target.path
+                let connectionID = UUID()
+                var started = Date()
+                var selector = sample.selector ?? (selection.current == "PASS" ? nil : selection.target.group)
+                if let since = oldSample, diagnosing == selection.target, sample.selector == nil,
+                   let previous = ClashRoute([selection.current == "DIRECT" ? "示例 · 新加坡" : "DIRECT"]) {
+                    oldSample = nil
+                    route = previous
+                    selector = selection.target.group
+                    started = since.addingTimeInterval(-60)
+                }
                 traffic.tracked[bundle, default: []].append(TrackedConnection(
-                    id: UUID(), started: Date(), route: sample.route,
-                    selector: sample.selector ?? (selection.current == "PASS" ? nil : selection.target.group)))
+                    id: connectionID, started: started, route: route, selector: selector))
+                if diagnosing == selection.target { traffic.diagnosticHosts[connectionID] = sample.host }
             }
-            let flow = Flow(peer: Endpoint(peer, peerPort), destinationPort: nil, bundle: selection?.target.path, route: sample.route)
+            let flow = Flow(peer: Endpoint(peer, peerPort), destinationPort: nil, bundle: selection?.target.path, route: route)
             traffic.index[Key(network: "TCP", source: source)] = [flow]
         }
         add("org.example.app101", "127.0.0.1", 58230, "127.0.0.1", 7890)

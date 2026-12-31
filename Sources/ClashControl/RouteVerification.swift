@@ -9,6 +9,11 @@ struct TrackedConnection: Hashable, Sendable {
     let started: Date
     let route: ClashRoute
     let selector: String?
+
+    func matchesDefault(_ choice: String, for target: ClashTarget) -> Bool {
+        choice == "PASS" ? selector == nil :
+            selector == target.group && (route.groups.first ?? route.node) == choice
+    }
 }
 
 struct RouteCheck: Sendable {
@@ -25,9 +30,7 @@ struct RouteCheck: Sendable {
     mutating func observe(_ flows: [TrackedConnection], for target: ClashTarget, now: Date = Date()) -> RouteVerification {
         for flow in flows where flow.started > since && flow.started <= now {
             if let selector = flow.selector, DomainRule.isDomainGroup(selector) { continue }
-            let matches = choice == "PASS" ? flow.selector == nil :
-                flow.selector == target.group && (flow.route.groups.first ?? flow.route.node) == choice
-            if matches { sawMatch = true } else { sawMismatch = true }
+            if flow.matchesDefault(choice, for: target) { sawMatch = true } else { sawMismatch = true }
         }
         if sawMismatch { return sawMatch ? .mixed : .mismatched }
         if sawMatch { return .matched }

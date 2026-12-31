@@ -24,6 +24,7 @@ struct ConnectionsSheet: View {
     @State private var failed = false
     @State private var showProxies = false
     @State private var routing: RouteEditor?
+    @State private var diagnosing: DiagnosisSubject?
     @State private var routes: ApplicationRoutes?
     @State private var matches = [SocketRow: ClashRoute]()
     @State private var targets = [Int32: ClashTarget]()
@@ -177,7 +178,7 @@ struct ConnectionsSheet: View {
         .task(id: refreshNeeded) {
             while refreshNeeded && !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(2)) } catch { return }
-                if !reading && !switching && routing == nil && pending == nil { refreshID += 1 }
+                if !reading && !switching && routing == nil && diagnosing == nil && pending == nil { refreshID += 1 }
             }
         }
     }
@@ -260,6 +261,9 @@ struct ConnectionsSheet: View {
         }
         .frame(width: 980, height: 600)
         .interactiveDismissDisabled(switching)
+        .sheet(item: $diagnosing, onDismiss: { refreshID += 1 }) { app in
+            ApplicationDiagnosisSheet(network: network, app: app)
+        }
         .sheet(item: $routing, onDismiss: { refreshID += 1 }) { editor in
             if editor.domains {
                 DomainSheet(target: editor.target, demo: demo, controller: clash)
@@ -484,6 +488,18 @@ struct ConnectionsSheet: View {
             }
         }.padding(.horizontal, 20).padding(.vertical, 3)
             .background(open ? Color.accentColor.opacity(0.075) : Color.clear)
+            .contextMenu {
+                if app.isApplication { diagnosisButton(app) }
+            }
+    }
+
+    private func diagnosisButton(_ app: ApplicationConnections) -> some View {
+        Button {
+            diagnosing = DiagnosisSubject(id: app.id, name: app.name, target: targets[app.id])
+        } label: {
+            Label("诊断此应用", systemImage: "waveform.path.ecg")
+        }.disabled(switching)
+            .help("检查该应用的全部连接和分流策略，包括被筛选隐藏的连接。")
     }
 
     private func pathCells(_ item: Result) -> some View {
@@ -513,6 +529,9 @@ struct ConnectionsSheet: View {
                     Text("本次累计接收 \(bytes(stats.received))")
                     Text("发送 \(bytes(stats.sent))")
                     Spacer()
+                    if item.app.isApplication {
+                        diagnosisButton(item.app).controlSize(.small)
+                    }
                     if let app = targets[item.id] {
                         let pinned = network.pinned.contains(app)
                         Button {
@@ -721,7 +740,7 @@ private extension ClashRoute {
     var description: String { (groups + [nodeLabel]).joined(separator: " → ") }
 }
 
-private struct ConnectionLine: View {
+struct ConnectionLine: View {
     let connection: AppConnection?
     let route: ClashRoute?
     @State private var expanded = false

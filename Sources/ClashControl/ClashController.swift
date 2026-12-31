@@ -48,6 +48,7 @@ package struct ReconnectPlan: Identifiable, Sendable {
     package let id = UUID()
     package let target: ClashTarget
     fileprivate let connections: [TrackedConnection]
+    fileprivate var diagnosticHosts: [UUID: String]?
     package var count: Int { connections.count }
 }
 
@@ -250,8 +251,14 @@ package actor ClashController {
     package func reconnect(_ plan: ReconnectPlan, confirmed: Bool) async throws -> ReconnectResult {
         guard confirmed else { throw ClashError.cancelled }
         guard let transport else { return ReconnectResult(closed: plan.count, skipped: 0, remaining: 0) }
-        let current = try prepareReconnect(plan.target)
-        let live = Set(current.connections)
+        let live: Set<TrackedConnection>
+        if let hosts = plan.diagnosticHosts {
+            let data = try transport.request(method: "GET", path: "/connections", body: nil)
+            let latest = try ClashTraffic.diagnosis(data, for: plan.target)
+            live = Set(latest.connections(for: plan.target).filter { latest.diagnosticHost(for: $0.id) == hosts[$0.id] })
+        } else {
+            live = Set(try prepareReconnect(plan.target).connections)
+        }
         let eligible = plan.connections.filter(live.contains)
         var requested = Set<UUID>()
         for flow in eligible {
@@ -429,5 +436,57 @@ extension ClashController {
         } else {
             demoDomains[plan.target] = next
         }
+    }
+}
+
+extension ClashController {
+    package func diagnose(_ target: ClashTarget, simulateOld: Bool = false) -> ApplicationDiagnosis {
+        diagnose(target, rules: try? domainRules(target), simulateOld: simulateOld)
+    }
+
+    func diagnose(_ target: ClashTarget, rules: [DomainRule]?, simulateOld: Bool = false) -> ApplicationDiagnosis {
+        var status: DomainStatus?
+        var policyError: ClashError?
+        do { status = try domainStatus(target, rules: rules ?? []) }
+        catch { policyError = error as? ClashError ?? .invalidResponse }
+
+        var traffic: ClashTraffic?
+        var trafficError: ClashError?
+        let simulatedSwitch = transport == nil && simulateOld ? Date().addingTimeInterval(-30) : nil
+        if let transport {
+            do {
+                let data = try transport.request(method: "GET", path: "/connections", body: nil)
+                traffic = try ClashTraffic.diagnosis(data, for: target)
+            } catch { trafficError = error as? ClashError ?? .invalidResponse }
+        } else if let selection = status?.selection {
+            traffic = .sample([target: selection], domains: demoDomains, diagnosing: target, simulatedSwitch: simulatedSwitch)
+        }
+        let check = checks[target]
+        let since = check?.choice == status?.selection?.current ? check?.since : nil
+        return ApplicationDiagnosis(target: target, status: status, policyError: policyError,
+                                    traffic: traffic, trafficError: trafficError, rules: rules,
+                                    switchedAt: simulatedSwitch ?? since)
+    }
+
+    package func reconnectDifferences(_ report: ApplicationDiagnosis, confirmed: Bool) async throws -> ReconnectResult {
+        guard confirmed else { throw ClashError.cancelled }
+        let count = report.differences.count
+        guard count > 0 else { throw ClashError.missing }
+        guard transport != nil else { return ReconnectResult(closed: count, skipped: 0, remaining: 0) }
+        let plan = try diagnosticPlan(report, current: diagnose(report.target))
+        let result = try await reconnect(plan, confirmed: true)
+        return ReconnectResult(closed: result.closed, skipped: count - plan.count + result.skipped,
+                               remaining: result.remaining)
+    }
+
+    func diagnosticPlan(_ report: ApplicationDiagnosis, current: ApplicationDiagnosis) throws -> ReconnectPlan {
+        guard report.target == current.target, current.traffic != nil, current.status?.stale == false,
+              current.status?.selection == report.status?.selection else { throw ClashError.conflict }
+        // Limit reconnects to the exact previewed flows still showing the same policy difference.
+        let live = Dictionary(uniqueKeysWithValues: current.differences.map { ($0.id, $0) })
+        let eligible = report.differences.filter { live[$0.id] == $0 }
+        guard !eligible.isEmpty else { throw ClashError.conflict }
+        let hosts = eligible.reduce(into: [UUID: String]()) { $0[$1.id] = $1.host }
+        return ReconnectPlan(target: report.target, connections: eligible.map(\.flow), diagnosticHosts: hosts)
     }
 }

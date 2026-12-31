@@ -42,6 +42,7 @@ package struct ScenePlan: Sendable {
     package struct Step: Sendable {
         package let before: ClashSelection
         package let choice: String
+        package var requiresChange: Bool { before.current != choice || before.temporary != nil }
     }
 
     package let name: String
@@ -55,6 +56,7 @@ package struct ScenePlan: Sendable {
 
 package struct SceneResult: Sendable {
     package let undo: ScenePlan?
+    package let appliedCount: Int
     package let failed: ClashTarget?
     package let error: ClashError?
 }
@@ -65,6 +67,9 @@ extension ClashController {
         let steps = try scene.rules.map { rule in
             try Task.checkCancellation()
             guard let before = try read(rule.target) else { throw ClashError.missing }
+            if let temporary = before.temporary, !before.options.contains(temporary.original) {
+                throw ClashError.missing
+            }
             guard before.options.contains(rule.choice) else { throw ClashError.conflict }
             return ScenePlan.Step(before: before, choice: rule.choice)
         }
@@ -79,17 +84,20 @@ extension ClashController {
                   try read(step.before.target) == step.before else { throw ClashError.conflict }
         }
         var undoSteps = [ScenePlan.Step]()
+        var applied = 0
         var failure: (target: ClashTarget, error: ClashError)?
-        for step in plan.steps where step.before.current != step.choice {
+        for step in plan.steps where step.requiresChange {
             do {
                 let after = try change(step.before, to: step.choice, confirmed: true)
-                undoSteps.append(.init(before: after, choice: step.before.current))
+                applied += 1
+                let original = step.before.temporary?.original ?? step.before.current
+                if original != step.choice { undoSteps.append(.init(before: after, choice: original)) }
             } catch {
                 failure = (step.before.target, error as? ClashError ?? .unverified)
                 break
             }
         }
         let undo = undoSteps.isEmpty ? nil : ScenePlan(name: plan.name, steps: undoSteps)
-        return SceneResult(undo: undo, failed: failure?.target, error: failure?.error)
+        return SceneResult(undo: undo, appliedCount: applied, failed: failure?.target, error: failure?.error)
     }
 }

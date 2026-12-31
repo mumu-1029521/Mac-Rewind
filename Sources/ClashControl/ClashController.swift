@@ -35,6 +35,7 @@ package struct ClashSelection: Equatable, Sendable {
     package let current: String
     package let options: [String]
     package let undo: String?
+    package var temporary: TemporaryRoute?
 }
 
 package struct ApplicationRoutes: Sendable {
@@ -96,6 +97,13 @@ package actor ClashController {
     private var groupUndo = [String: (from: String, to: String)]()
     private var demoGroups = [String: String]()
     private var checks = [ClashTarget: RouteCheck]()
+    private var quitting = false
+    private nonisolated let routeEvents = AsyncStream.makeStream(
+        of: [ClashTarget: TemporaryRoute].self, bufferingPolicy: .bufferingNewest(1))
+    package nonisolated var temporaryUpdates: AsyncStream<[ClashTarget: TemporaryRoute]> { routeEvents.stream }
+    package private(set) var temporaryRoutes = [ClashTarget: TemporaryRoute]() {
+        didSet { routeEvents.continuation.yield(temporaryRoutes) }
+    }
 
     package init(demo: Bool) {
         transport = demo ? nil : VergeSocket()
@@ -305,20 +313,37 @@ package actor ClashController {
     }
 
     private func selection(_ target: ClashTarget, current: String, options: [String]) -> ClashSelection {
+        // Once a different choice has been observed, the old timer must never own this group again.
+        if var route = temporaryRoutes[target] {
+            if route.choice != current && route.priorChoice != current {
+                temporaryRoutes[target] = nil
+            } else if route.priorChoice != nil {
+                // A failed replacement may have left the preceding temporary choice in place.
+                route.choice = current
+                route.priorChoice = nil
+                temporaryRoutes[target] = route
+            }
+        }
         let prior = previous[target]
         let undo = prior?.to == current ? prior?.from : nil
         return ClashSelection(target: target, current: current, options: options,
-                              undo: undo.flatMap { options.contains($0) ? $0 : nil })
+                              undo: undo.flatMap { options.contains($0) ? $0 : nil },
+                              temporary: temporaryRoutes[target])
     }
 
     package func change(_ expected: ClashSelection, to choice: String, confirmed: Bool) throws -> ClashSelection {
         guard confirmed else { throw ClashError.cancelled }
         let target = expected.target
-        guard choice != expected.current, expected.options.contains(choice),
+        guard (choice != expected.current || expected.temporary != nil), expected.options.contains(choice),
               try read(target) == expected else { throw ClashError.conflict }
+        if choice == expected.current, let route = expected.temporary {
+            try keepTemporary(route)
+            return selection(target, current: choice, options: expected.options)
+        }
 
         let last = previous[target]
-        previous[target] = (expected.current, choice)
+        let original = expected.temporary?.original ?? expected.current
+        previous[target] = original == choice ? nil : (original, choice)
         if let transport {
             let body = try JSONEncoder().encode(["name": choice])
             do {
@@ -489,4 +514,62 @@ extension ClashController {
         let hosts = eligible.reduce(into: [UUID: String]()) { $0[$1.id] = $1.host }
         return ReconnectPlan(target: report.target, connections: eligible.map(\.flow), diagnosticHosts: hosts)
     }
+}
+
+extension ClashController {
+    package func changeTemporarily(_ expected: ClashSelection, to choice: String, duration: TemporaryDuration,
+                                   confirmed: Bool) throws -> ClashSelection {
+        guard confirmed, !quitting else { throw ClashError.cancelled }
+        guard duration != .demo || transport == nil else { throw ClashError.rejected }
+        let target = expected.target
+        let original = expected.temporary?.original ?? expected.current
+        guard choice != original, expected.options.contains(original) else { throw ClashError.conflict }
+        let verified: ClashSelection
+        do {
+            verified = try change(expected, to: choice, confirmed: true)
+        } catch ClashError.unverified {
+            var route = TemporaryRoute(target: target, original: original, choice: choice, duration: duration)
+            route.failure = .unverified
+            route.priorChoice = expected.temporary?.choice
+            previous[target] = nil
+            temporaryRoutes[target] = route
+            throw ClashError.unverified
+        }
+        previous[target] = nil
+        temporaryRoutes[target] = TemporaryRoute(target: target, original: original, choice: choice, duration: duration)
+        return selection(target, current: choice, options: verified.options)
+    }
+
+    @discardableResult
+    package func restoreTemporary(_ route: TemporaryRoute) throws -> Bool {
+        let target = route.target
+        guard temporaryRoutes[target] == route else { return false }
+        do {
+            guard let current = try read(target) else { throw ClashError.missing }
+            guard current.temporary?.id == route.id else { return false }
+            guard current.options.contains(route.original) else { throw ClashError.missing }
+            _ = try change(current, to: route.original, confirmed: true)
+            return true
+        } catch {
+            if temporaryRoutes[target]?.id == route.id {
+                temporaryRoutes[target]?.failure = error as? ClashError ?? .unverified
+            }
+            throw error
+        }
+    }
+
+    package func keepTemporary(_ route: TemporaryRoute) throws {
+        guard temporaryRoutes[route.target] == route else { throw ClashError.conflict }
+        temporaryRoutes[route.target] = nil
+    }
+
+    package func prepareToQuit() -> [TemporaryRoute] {
+        quitting = true
+        for route in Array(temporaryRoutes.values) {
+            _ = try? restoreTemporary(route)
+        }
+        return Array(temporaryRoutes.values)
+    }
+
+    package func cancelQuit() { quitting = false }
 }

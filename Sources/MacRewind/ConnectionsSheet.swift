@@ -29,6 +29,7 @@ struct ConnectionsSheet: View {
     @State private var matches = [SocketRow: ClashRoute]()
     @State private var targets = [Int32: ClashTarget]()
     @State private var pending: Confirmation?
+    @State private var duration: TemporaryDuration?
     @State private var switching = false
     @State private var notice = ""
     @FocusState private var searching: Bool
@@ -37,6 +38,7 @@ struct ConnectionsSheet: View {
         let target: ClashTarget
         let group: String?
         var domains = false
+        var temporary = false
         var id: String { target.id }
     }
 
@@ -132,6 +134,15 @@ struct ConnectionsSheet: View {
             if compact { quickPanel(visible) }
             else { center(visible) }
         }
+        .environment(network.temporary)
+        .onChange(of: network.temporary.routes) { before, current in
+            if !switching && !reading { refreshID += 1 }
+            if current.values.contains(where: { $0.failure != nil }) {
+                notice = "临时分流待核对，请打开「管理临时分流」。"
+            } else if before.count > current.count && !switching {
+                notice = "临时分流已结束，请核对当前策略。"
+            }
+        }
         .onChange(of: network.revision) { _, _ in
             if !compact { refreshID += 1 }
         }
@@ -158,12 +169,14 @@ struct ConnectionsSheet: View {
             }
             if !compact, let focus = network.focus {
                 network.focus = nil
+                let temporary = network.temporaryFocus
+                network.temporaryFocus = false
                 scope = .all
                 if let pid = apps.first(where: { $0.value == focus })?.key {
                     search = result?.apps.first { $0.id == pid }?.name ?? ""
                     selection = pid
-                    if snapshot.selections[focus] == nil {
-                        routing = RouteEditor(target: focus, group: nil)
+                    if temporary || snapshot.selections[focus] == nil {
+                        routing = RouteEditor(target: focus, group: nil, temporary: temporary)
                     }
                 }
             }
@@ -245,6 +258,16 @@ struct ConnectionsSheet: View {
                 }
                 Spacer()
                 Menu {
+                    Button("管理临时分流…") { network.manageTemporary = true }
+                    Divider()
+                    ForEach(registeredApps, id: \.self) { app in
+                        Button(app.name) { routing = RouteEditor(target: app, group: nil, temporary: true) }
+                    }
+                    if registeredApps.isEmpty { Text("请先为应用接入独立分流") }
+                } label: {
+                    temporaryLabel
+                }.fixedSize().disabled(switching)
+                Menu {
                     ForEach(Array(Set(targets.values)).sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending },
                             id: \.self) { app in
                         Button(app.name) { routing = RouteEditor(target: app, group: nil, domains: true) }
@@ -261,6 +284,10 @@ struct ConnectionsSheet: View {
         }
         .frame(width: 980, height: 600)
         .interactiveDismissDisabled(switching)
+        .sheet(isPresented: Binding(get: { network.manageTemporary }, set: { network.manageTemporary = $0 }),
+               onDismiss: { refreshID += 1 }) {
+            TemporaryRoutesSheet(network: network)
+        }
         .sheet(item: $diagnosing, onDismiss: { refreshID += 1 }) { app in
             ApplicationDiagnosisSheet(network: network, app: app)
         }
@@ -270,7 +297,7 @@ struct ConnectionsSheet: View {
             } else {
                 ClashSheet(target: editor.target, demo: demo, controller: clash,
                            applications: editor.group == nil ? Array(targets.values) : [editor.target],
-                           requestedGroup: editor.group)
+                           requestedGroup: editor.group, initialTemporary: editor.temporary)
             }
         }
         .alert(item: $pending) { action in
@@ -286,7 +313,8 @@ struct ConnectionsSheet: View {
             case .policy(let change):
                 let state = change.selection
                 let detail = policy(state.current) + " → " + policy(change.group)
-                let effect = demo ? "仅模拟此应用的新连接。" : "仅更改此应用的独立策略。已有连接保持原路径，其他应用和共享组不变。"
+                let effect = state.temporary != nil ? "将结束临时分流并持续使用所选策略，已有连接保持原路径。" :
+                    (demo ? "仅模拟此应用的新连接。" : "仅更改此应用的独立策略。已有连接保持原路径，其他应用和共享组不变。")
                 return Alert(title: Text("仅切换「\(state.target.name)」？"), message: Text(detail + "\n" + effect),
                              primaryButton: .default(Text(demo ? "确认模拟" : "确认切换")) {
                                  Task { await apply(change) }
@@ -313,6 +341,18 @@ struct ConnectionsSheet: View {
             return
         }
         routing = RouteEditor(target: target, group: nil, domains: true)
+    }
+
+    private var registeredApps: [ClashTarget] {
+        (routes?.selections.keys.map { $0 } ?? []).sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    private var temporaryLabel: some View {
+        let active = network.temporary.routes
+        let failed = active.values.contains { $0.failure != nil }
+        return Label(active.isEmpty ? "临时分流" : "临时分流 (\(active.count))",
+                     systemImage: failed ? "exclamationmark.triangle" : "timer")
+            .labelStyle(.titleAndIcon)
     }
 
     private func quickPanel(_ visible: [Result]) -> some View {
@@ -361,14 +401,25 @@ struct ConnectionsSheet: View {
             if case let .policy(change) = pending {
                 Text("仅切换「\(change.selection.target.name)」？").font(.headline)
                 Text(policy(change.selection.current) + " → " + policy(change.group))
-                Text(demo ? "只修改模拟策略。" : "仅影响此应用的新连接。").foregroundStyle(.secondary)
+                RouteDurationPicker(target: change.selection.target, demo: demo, routing: network.temporary, duration: $duration)
+                if duration != nil && change.selection.temporary?.original == change.group {
+                    Text("这是原策略，请选择「持续生效」来提前恢复。").foregroundStyle(.secondary)
+                } else if duration != nil {
+                    Text("结束或退出 Mac Rewind 时尝试恢复「\(policy(change.selection.temporary?.original ?? change.selection.current))」。")
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text(change.selection.temporary == nil ? "仅影响此应用的新连接。" : "确认后将结束临时分流。")
+                        .foregroundStyle(.secondary)
+                }
                 HStack {
                     Button("取消") { pending = nil }
                     Spacer()
                     Button(demo ? "确认模拟" : "确认切换") {
                         pending = nil
-                        Task { await apply(change) }
+                        let selected = duration
+                        Task { await apply(change, duration: selected) }
                     }.buttonStyle(.borderedProminent)
+                        .disabled(duration != nil && change.selection.temporary?.original == change.group)
                 }
                 Spacer()
             } else {
@@ -406,6 +457,12 @@ struct ConnectionsSheet: View {
             Divider()
             HStack {
                 Button("打开规则中心") { network.openCenter() }
+                if !network.temporary.routes.isEmpty {
+                    Button {
+                        network.manageTemporary = true
+                        network.openCenter()
+                    } label: { temporaryLabel }.disabled(network.presented || network.tool != nil)
+                }
                 Spacer()
                 Button("退出 Mac Rewind") { NSApp.terminate(nil) }
             }.disabled(switching)
@@ -599,6 +656,9 @@ struct ConnectionsSheet: View {
         }
         return VStack(alignment: .leading, spacing: 3) {
             routeMenu(app, state: state, choices: choices)
+            if let route = network.temporary.routes[app] {
+                TemporaryCountdown(route: route).font(.caption)
+            }
             if let check = routes?.verification[app] {
                 verificationLabel(check)
             }
@@ -620,6 +680,11 @@ struct ConnectionsSheet: View {
 
     private func routeMenu(_ app: ClashTarget, state: ClashSelection?, choices: [ClashGroup]) -> some View {
         Menu {
+            Button("临时分流…") {
+                if compact { network.openCenter(app, temporaryFocus: true) }
+                else { routing = RouteEditor(target: app, group: nil, temporary: true) }
+            }
+            Divider()
             if let state {
                 routeChoice("PASS", state: state)
                 routeChoice("DIRECT", state: state)
@@ -639,7 +704,10 @@ struct ConnectionsSheet: View {
             }
             Divider()
             if let state, let undo = state.undo {
-                Button("撤销至「\(policy(undo))」…") { pending = .policy(RouteChange(selection: state, group: undo)) }
+                Button("撤销至「\(policy(undo))」…") {
+                    duration = nil
+                    pending = .policy(RouteChange(selection: state, group: undo))
+                }
             }
             if compact {
                 Button("在规则中心查看…") { network.openCenter(app) }
@@ -658,6 +726,7 @@ struct ConnectionsSheet: View {
 
     private func routeChoice(_ name: String, state: ClashSelection) -> some View {
         Button {
+            duration = nil
             pending = .policy(RouteChange(selection: state, group: name))
         } label: {
             if state.current == name {
@@ -668,12 +737,17 @@ struct ConnectionsSheet: View {
         }.disabled(state.current == name)
     }
 
-    private func apply(_ change: RouteChange) async {
+    private func apply(_ change: RouteChange, duration: TemporaryDuration? = nil) async {
         switching = true
         defer { switching = false; refreshID += 1 }
         let app = change.selection.target
         do {
-            let result = try await clash.change(change.selection, to: change.group, confirmed: true)
+            let result: ClashSelection
+            if let duration {
+                result = try await network.temporary.change(change.selection, to: change.group, duration: duration)
+            } else {
+                result = try await clash.change(change.selection, to: change.group, confirmed: true)
+            }
             if compact { network.revision += 1 }
             notice = "\(app.name) · " + (demo ? "已模拟切换" : "已确认新连接策略") + " · " + policy(result.current)
         } catch ClashError.unverified {

@@ -15,7 +15,10 @@ final class NetworkMenu: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     var requestedSnapshot: UUID?
     var requestedAlert: UUID?
     let controller: ClashController
+    let temporary: TemporaryRouting
     let library: SceneLibrary
+    var manageTemporary = false
+    var temporaryFocus = false
     var tool: Tool?
     var pinned = Set<ClashTarget>()
     var presented = false
@@ -30,11 +33,16 @@ final class NetworkMenu: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         session = Session(demo: demo)
         alerts = NetworkAlerts(session: session)
         controller = ClashController(demo: demo)
+        temporary = TemporaryRouting(controller: controller, demo: demo)
         library = SceneLibrary(demo: demo)
         super.init()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        temporary.shouldTerminate(sender)
+    }
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         alerts.notifications.install { [weak self] id in
@@ -99,11 +107,12 @@ final class NetworkMenu: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         popover.contentViewController = nil
     }
 
-    func openCenter(_ target: ClashTarget? = nil) {
+    func openCenter(_ target: ClashTarget? = nil, temporaryFocus: Bool = false) {
         popover.performClose(nil)
         openWindow?(id: "main")
         NSApp.activate(ignoringOtherApps: true)
         focus = target
+        self.temporaryFocus = temporaryFocus
         revision += 1
         presented = true
     }

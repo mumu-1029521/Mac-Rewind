@@ -8,7 +8,10 @@ struct ClashSheet: View {
     let controller: ClashController
     let applications: [ClashTarget]
     let requestedGroup: String?
+    var initialTemporary = false
+    @Environment(TemporaryRouting.self) private var temporary
     @Environment(\.dismiss) private var dismiss
+    @State private var duration: TemporaryDuration?
     @State private var selection: ClashSelection?
     @State private var choice: String?
     @State private var filter = ""
@@ -29,7 +32,7 @@ struct ClashSheet: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 10) {
                 Text(target.name).lineLimit(1).font(.title2.weight(.semibold))
-                Text(demo ? "模拟分流" : "Clash Verge").foregroundStyle(.secondary)
+                Text(duration != nil ? "临时分流" : demo ? "模拟分流" : "Clash Verge").foregroundStyle(.secondary)
                 Spacer()
                 if reading {
                     ProgressView().controlSize(.small)
@@ -69,12 +72,16 @@ struct ClashSheet: View {
                     Button("重新检查") { Task { await load() } }
                         .buttonStyle(.borderedProminent).disabled(reading)
                 } else if let selection {
-                    if let undo = selection.undo {
-                        Button("撤销上次切换…") { choice = undo; confirmSwitch = true }
+                    if let route = selection.temporary {
+                        Button("提前恢复…") { choice = route.original; duration = nil; confirmSwitch = true }
+                            .disabled(reading || !selection.options.contains(route.original))
+                    } else if let undo = selection.undo {
+                        Button("撤销上次切换…") { choice = undo; duration = nil; confirmSwitch = true }
                     }
-                    Button(demo ? "模拟切换…" : "切换策略…") { confirmSwitch = true }
+                    Button(actionTitle(selection)) { confirmSwitch = true }
                         .buttonStyle(.borderedProminent)
-                        .disabled(reading || choice == nil || choice == selection.current)
+                        .disabled(reading || choice == nil || (choice == selection.current && selection.temporary == nil) ||
+                                  (duration != nil && choice == selection.temporary?.original))
                 } else if !demo && !reading {
                     if fault == .customScript {
                         Button("复制分流函数") { copyFunction() }
@@ -86,16 +93,25 @@ struct ClashSheet: View {
         }
         .padding(22).frame(width: 540)
         .interactiveDismissDisabled(reading)
-        .task { await load() }
+        .task {
+            if initialTemporary { duration = .tenMinutes }
+            await load()
+        }
+        .onChange(of: temporary.routes[target]) { _, route in
+            if !reading && !confirmSwitch && preview == nil && installed == nil && selection?.temporary != route {
+                Task { await load() }
+            }
+        }
         .alert("确认切换 \(target.name) 的策略？", isPresented: $confirmSwitch) {
-            Button("取消", role: .cancel) {}
+            Button("取消", role: .cancel) {
+                if selection?.temporary != temporary.routes[target] { Task { await load() } }
+            }
             if let selection, let choice {
                 Button(demo ? "确认模拟" : "确认切换") { Task { await apply(selection, choice) } }
             }
         } message: {
             if let selection, let choice {
-                Text("\(label(selection.current)) → \(label(choice))\n" +
-                     (demo ? "只修改演示数据。" : "只影响由 Clash 接管并匹配该规则的新连接。现有连接不会被主动断开。"))
+                Text("\(label(selection.current)) → \(label(choice))\n" + effect(selection))
             }
         }
         .alert("确认修改 Clash Verge 全局扩展脚本？", isPresented: $confirmScript) {
@@ -106,6 +122,22 @@ struct ClashSheet: View {
         }
     }
 
+    private func actionTitle(_ state: ClashSelection) -> String {
+        if state.temporary != nil && choice == state.current {
+            return duration == nil ? "保留当前策略…" : "重新计时…"
+        }
+        if duration != nil { return demo ? "模拟临时分流…" : "开始临时分流…" }
+        return demo ? "模拟切换…" : "切换策略…"
+    }
+
+    private func effect(_ state: ClashSelection) -> String {
+        let scope = demo ? "仅修改演示数据。" : "仅影响新连接，域名规则优先。不会断开已有连接。"
+        if let duration {
+            return "\(duration.rawValue)。结束或正常退出 Mac Rewind 时尝试恢复「\(label(state.temporary?.original ?? state.current))」。\n" + scope
+        }
+        return (state.temporary == nil ? "" : "临时分流将结束，不再自动恢复。\n") + scope
+    }
+
     private func selector(_ state: ClashSelection) -> some View {
         let term = filter.trimmingCharacters(in: .whitespacesAndNewlines)
         let nodes = state.options.filter { term.isEmpty || label($0).localizedCaseInsensitiveContains(term) }
@@ -114,8 +146,17 @@ struct ClashSheet: View {
                 Text("当前策略").foregroundStyle(.secondary)
                 Text(label(state.current)).fontWeight(.medium).lineLimit(1).help(state.current)
                 Spacer()
-                if !demo {
+                if let route = state.temporary {
+                    TemporaryCountdown(route: route).font(.callout)
+                } else if !demo {
                     Button("移除分流…") { prepare(adding: false) }.buttonStyle(.borderless)
+                }
+            }
+            HStack(spacing: 12) {
+                RouteDurationPicker(target: target, demo: demo, routing: temporary, duration: $duration)
+                if duration != nil {
+                    Text("结束后恢复 · " + label(state.temporary?.original ?? state.current))
+                        .lineLimit(1).foregroundStyle(.secondary)
                 }
             }
             TextField("搜索策略组或节点", text: $filter).textFieldStyle(.roundedBorder)
@@ -224,11 +265,20 @@ struct ClashSheet: View {
         defer { reading = false }
         fault = nil
         do {
-            let result = try await controller.change(state, to: name, confirmed: true)
+            let result: ClashSelection
+            if let duration {
+                result = try await temporary.change(state, to: name, duration: duration)
+            } else {
+                result = try await controller.change(state, to: name, confirmed: true)
+            }
             selection = result
             choice = result.current
             filter = ""
-            message = demo ? "已模拟切换，不影响本机流量。" : "Clash 已回读确认。新策略用于后续匹配的连接。"
+            if let route = result.temporary {
+                message = "临时分流已开启，结束后恢复「\(label(route.original))」。"
+            } else {
+                message = demo ? "已模拟切换，不影响本机流量。" : "Clash 已回读确认。新策略用于后续匹配的连接。"
+            }
         } catch {
             selection = nil
             fault = error as? ClashError ?? .unverified

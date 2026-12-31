@@ -80,6 +80,10 @@ struct ScenesSheet: View {
                         Text(undoing ? "将恢复下列应用切换前的策略。若策略已变，会停止撤销。" :
                             "只影响这些应用的新连接。已有连接和共享分组保持原样。")
                             .foregroundStyle(.secondary)
+                        if plan?.steps.contains(where: { $0.before.temporary != nil }) == true {
+                            Text("确认后将结束所列应用的临时分流，即使策略相同。撤销会恢复临时分流前的策略。")
+                                .foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                        }
                         if !problem.isEmpty && !undoing {
                             Label(problem, systemImage: "exclamationmark.triangle")
                                 .foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
@@ -102,7 +106,7 @@ struct ScenesSheet: View {
                         Button("预览撤销…") { undoing = true; message = "" }.disabled(applying || loading)
                     }
                     if let plan {
-                        let changed = plan.steps.filter { $0.before.current != $0.choice }.count
+                        let changed = plan.steps.filter(\.requiresChange).count
                         Button(changed == 0 ? "策略已一致" : undoing ? "确认撤销" : network.demo ? "确认模拟切换" : "确认切换") {
                             applying = true
                             Task { await apply(plan) }
@@ -137,7 +141,7 @@ struct ScenesSheet: View {
 
     private var comparison: some View {
         let rows = plan?.steps.map { NetworkScene.Rule(target: $0.before.target, choice: $0.choice) } ?? current?.rules ?? []
-        let states = plan?.steps.reduce(into: [ClashTarget: String]()) { $0[$1.before.target] = $1.before.current } ?? [:]
+        let states = plan?.steps.reduce(into: [ClashTarget: ClashSelection]()) { $0[$1.before.target] = $1.before } ?? [:]
         return VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Text("应用").frame(maxWidth: .infinity, alignment: .leading)
@@ -150,13 +154,14 @@ struct ScenesSheet: View {
                 VStack(spacing: 0) {
                     ForEach(rows, id: \.target) { rule in
                         let app = rule.target
-                        let before = states[app]
+                        let before = states[app]?.current
                         HStack(spacing: 8) {
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(app.name).fontWeight(.medium)
                                 Text(app.id).font(.caption).foregroundStyle(.secondary)
                             }.lineLimit(1).frame(maxWidth: .infinity, alignment: .leading).help(app.path)
-                            Text(before.map(scenePolicy) ?? "—").lineLimit(1).frame(width: 142, alignment: .leading)
+                            Text((states[app]?.temporary != nil ? "临时 · " : "") +
+                                 (before.map(scenePolicy) ?? "—")).lineLimit(1).frame(width: 142, alignment: .leading)
                                 .help(before.map(scenePolicy) ?? "无法核实")
                             Image(systemName: before == rule.choice ? "checkmark.circle.fill" : "arrow.right")
                                 .foregroundStyle(before == rule.choice ? Color.green : .secondary).frame(width: 18)
@@ -199,10 +204,10 @@ struct ScenesSheet: View {
             refresh()
             if reversing {
                 library.undo = result.failed.flatMap { plan.remaining(from: $0) }
-            } else if let undo = result.undo {
-                library.undo = undo
+            } else if result.appliedCount > 0 {
+                library.undo = result.undo
             }
-            let count = result.undo?.steps.count ?? 0
+            let count = result.appliedCount
             if let failed = result.failed {
                 let status = result.error == .unverified ? "结果未知，请核对 Clash" : "失败，已停止"
                 message = "已核实 \(count) 项。\(failed.name) \(status)。"
@@ -219,7 +224,7 @@ struct ScenesSheet: View {
         switch error as? ClashError {
         case .unavailable, .denied: return "请检查 Clash Verge 的本机控制接口。"
         case .notRuleMode, .noProcess: return "请开启规则模式和进程识别。"
-        case .missing: return "有应用尚未接入独立分流，请在规则中心检查。"
+        case .missing: return "请检查应用是否接入独立分流。若临时分流的原策略已失效，请先恢复该节点或在「管理临时分流」中保留当前策略。"
         case .conflict: return "策略、节点或规则已变化，请刷新或编辑场景。"
         default: return "无法核实策略，请检查 Clash 后刷新。"
         }

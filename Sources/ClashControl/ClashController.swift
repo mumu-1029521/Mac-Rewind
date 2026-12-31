@@ -1,0 +1,329 @@
+import Foundation
+import RewindCore
+
+package enum ClashError: Error, Equatable {
+    case unavailable, invalidResponse, missing, denied, rejected
+    case notRuleMode, noProcess, conflict, unverified, cancelled
+    case customScript, file, pending
+}
+
+package struct ClashTarget: Codable, Hashable, Sendable, Identifiable {
+    package let id: String
+    package let path: String
+    package var group: String { "MacRewind-" + id }
+    package var name: String { URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent }
+
+    package init?(id: String, path: String) {
+        guard SafeField.identifier(id), id.contains("."), !id.hasPrefix("org.macrewind."),
+              id != "io.github.clash-verge-rev.clash-verge-rev",
+              path.hasPrefix("/"), path.hasSuffix(".app"), path.utf8.count <= 1024,
+              !path.contains("/../"), !path.contains("/./"), !path.contains("//"),
+              !path.contains(".app/"), !path.contains(","),
+              path.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil else { return nil }
+        self.id = id
+        self.path = path
+    }
+
+    var pattern: String {
+        let escaped = path.map { "\\.^$|?*+()[]{}".contains($0) ? "\\" + String($0) : String($0) }.joined()
+        return "^" + escaped + "/Contents/.*"
+    }
+}
+
+package struct ClashSelection: Equatable, Sendable {
+    package let target: ClashTarget
+    package let current: String
+    package let options: [String]
+    package let undo: String?
+}
+
+package struct ApplicationRoutes: Sendable {
+    package let traffic: ClashTraffic?
+    package let groups: [ClashGroup]
+    package let selections: [ClashTarget: ClashSelection]
+    package var verification = [ClashTarget: RouteVerification]()
+}
+
+package struct ReconnectPlan: Identifiable, Sendable {
+    package let id = UUID()
+    package let target: ClashTarget
+    fileprivate let connections: [TrackedConnection]
+    package var count: Int { connections.count }
+}
+
+package struct ReconnectResult: Sendable {
+    package let closed: Int
+    package let skipped: Int
+    package let remaining: Int
+}
+
+package struct ClashGroup: Identifiable, Equatable, Sendable {
+    package let name: String
+    package let type: String
+    package let current: String?
+    package let options: [String]
+    package let undo: String?
+    package var id: String { name }
+    package var selectable: Bool {
+        guard type == "Selector", let current, options.contains(current) else { return false }
+        return requestPath != nil
+    }
+
+    var requestPath: String? {
+        // Some core versions unescape a path twice. Refuse ambiguous names.
+        guard !name.isEmpty, name != ".", name != "..", name.utf8.count <= 1024,
+              name.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil,
+              name.range(of: "%[0-9A-Fa-f]{2}", options: .regularExpression) == nil,
+              let escaped = name.addingPercentEncoding(withAllowedCharacters:
+                CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~"))
+        else { return nil }
+        return "/proxies/" + escaped
+    }
+}
+
+protocol ClashTransport: Sendable {
+    func request(method: String, path: String, body: Data?) throws -> Data
+}
+
+extension VergeSocket: ClashTransport {}
+
+package actor ClashController {
+    private let transport: (any ClashTransport)?
+    private var previous = [ClashTarget: (from: String, to: String)]()
+    private var simulated = [ClashTarget: String]()
+    private var groupUndo = [String: (from: String, to: String)]()
+    private var demoGroups = [String: String]()
+    private var checks = [ClashTarget: RouteCheck]()
+
+    package init(demo: Bool) {
+        transport = demo ? nil : VergeSocket()
+    }
+
+    init(transport: any ClashTransport) { self.transport = transport }
+
+    private struct Config: Decodable {
+        let mode: String
+        let process: String?
+        enum CodingKeys: String, CodingKey {
+            case mode
+            case process = "find-process-mode"
+        }
+    }
+
+    private struct Rules: Decodable {
+        struct Rule: Decodable {
+            struct Extra: Decodable { let disabled: Bool? }
+            let type: String
+            let payload: String
+            let proxy: String
+            let extra: Extra?
+        }
+        let rules: [Rule]
+    }
+
+    private struct Groups: Decodable {
+        struct Group: Decodable {
+            let type: String
+            let now: String?
+            let all: [String]?
+        }
+        let proxies: [String: Group]
+    }
+
+    private func get<T: Decodable>(_ path: String, using transport: any ClashTransport) throws -> T {
+        let data = try transport.request(method: "GET", path: path, body: nil)
+        guard let value = try? JSONDecoder().decode(T.self, from: data) else { throw ClashError.invalidResponse }
+        return value
+    }
+
+    package func groups() throws -> [ClashGroup] {
+        groupList(try groupData())
+    }
+
+    private func groupData() throws -> Groups {
+        let data: Groups
+        if let transport {
+            data = try get("/proxies", using: transport)
+        } else {
+            let nodes = ["示例 · 东京", "示例 · 新加坡", "示例 · 法兰克福"]
+            data = Groups(proxies: [
+                "节点选择": .init(type: "Selector", now: demoGroups["节点选择"] ?? "自动选择",
+                                  all: ["自动选择", "DIRECT"] + nodes),
+                "影音服务": .init(type: "Selector", now: demoGroups["影音服务"] ?? nodes[1],
+                                  all: ["节点选择", "DIRECT"] + nodes),
+                "自动选择": .init(type: "URLTest", now: nodes[0], all: nodes)
+            ])
+        }
+        return data
+    }
+
+    private func groupList(_ data: Groups) -> [ClashGroup] {
+        let order = data.proxies["GLOBAL"]?.all ?? []
+        var seen = Set<String>()
+        return (order + data.proxies.keys.sorted()).compactMap { name in
+            guard seen.insert(name).inserted, !name.hasPrefix("MacRewind-"),
+                  let group = data.proxies[name], let members = group.all else { return nil }
+            var unique = Set<String>()
+            let allowed = members.filter { !$0.hasPrefix("MacRewind-") && unique.insert($0).inserted }
+            let prior = groupUndo[name]
+            let undo = prior?.to == group.now ? prior?.from : nil
+            return ClashGroup(name: name, type: group.type, current: group.now, options: allowed,
+                              undo: undo.flatMap { allowed.contains($0) ? $0 : nil })
+        }
+    }
+
+    package func switchGroup(_ expected: ClashGroup, to choice: String, confirmed: Bool) throws -> [ClashGroup] {
+        guard confirmed else { throw ClashError.cancelled }
+        let name = expected.name
+        guard expected.selectable, let current = expected.current, current != choice,
+              expected.options.contains(choice), let path = expected.requestPath,
+              try groups().first(where: { $0.name == name }) == expected else { throw ClashError.conflict }
+        let prior = groupUndo[name]
+        groupUndo[name] = (current, choice)
+        if let transport {
+            do {
+                let body = try JSONEncoder().encode(["name": choice])
+                _ = try transport.request(method: "PUT", path: path, body: body)
+            } catch let error as ClashError where error == .denied || error == .rejected || error == .missing {
+                groupUndo[name] = prior
+                throw error
+            } catch { throw ClashError.unverified }
+        } else {
+            demoGroups[name] = choice
+        }
+        guard let updated = try? groups(), updated.first(where: { $0.name == name })?.current == choice
+        else { throw ClashError.unverified }
+        return updated
+    }
+
+    // Sample the controller once per refresh. One app's invalid selector must not hide other flows.
+    package func applicationRoutes(for targets: [ClashTarget]) -> ApplicationRoutes {
+        guard let transport else {
+            var selections = [ClashTarget: ClashSelection]()
+            for target in targets { selections[target] = try? read(target) }
+            return verify(ApplicationRoutes(traffic: .sample(selections), groups: (try? groups()) ?? [], selections: selections))
+        }
+        let traffic: ClashTraffic? = try? get("/connections", using: transport)
+        guard let data = try? groupData() else {
+            return ApplicationRoutes(traffic: traffic, groups: [], selections: [:])
+        }
+        var selections = [ClashTarget: ClashSelection]()
+        let registered = targets.filter { data.proxies[$0.group] != nil }
+        if !registered.isEmpty, let rules = try? activeRules(transport) {
+            for target in registered {
+                selections[target] = try? read(target, rules: rules, groups: data)
+            }
+        }
+        return verify(ApplicationRoutes(traffic: traffic, groups: groupList(data), selections: selections))
+    }
+
+    private func verify(_ routes: ApplicationRoutes) -> ApplicationRoutes {
+        guard let traffic = routes.traffic else { return routes }
+        var result = routes
+        for (target, state) in routes.selections {
+            guard var check = checks[target] else { continue }
+            guard check.choice == state.current else { checks[target] = nil; continue }
+            result.verification[target] = check.observe(traffic.connections(for: target), for: target)
+            checks[target] = check
+        }
+        return result
+    }
+
+    private func activeRules(_ transport: any ClashTransport) throws -> Rules {
+        let config: Config = try get("/configs", using: transport)
+        guard config.mode.lowercased() == "rule" else { throw ClashError.notRuleMode }
+        guard config.process == "strict" || config.process == "always" else { throw ClashError.noProcess }
+        return try get("/rules", using: transport)
+    }
+
+    package func prepareReconnect(_ target: ClashTarget) throws -> ReconnectPlan {
+        let traffic: ClashTraffic
+        if let transport {
+            traffic = try get("/connections", using: transport)
+        } else {
+            traffic = try .sample([target: read(target)].compactMapValues { $0 })
+        }
+        return ReconnectPlan(target: target, connections: traffic.connections(for: target))
+    }
+
+    package func reconnect(_ plan: ReconnectPlan, confirmed: Bool) async throws -> ReconnectResult {
+        guard confirmed else { throw ClashError.cancelled }
+        guard let transport else { return ReconnectResult(closed: plan.count, skipped: 0, remaining: 0) }
+        let current = try prepareReconnect(plan.target)
+        let live = Set(current.connections)
+        let eligible = plan.connections.filter(live.contains)
+        var requested = Set<UUID>()
+        for flow in eligible {
+            let path = "/connections/" + flow.id.uuidString.lowercased()
+            requested.insert(flow.id)
+            do { _ = try transport.request(method: "DELETE", path: path, body: nil) }
+            catch { break }
+        }
+        guard !requested.isEmpty else { return ReconnectResult(closed: 0, skipped: plan.count, remaining: 0) }
+        // A successful DELETE response alone does not prove the connection has disappeared.
+        try? await Task.sleep(for: .milliseconds(200))
+        guard let after: ClashTraffic = try? get("/connections", using: transport) else { throw ClashError.unverified }
+        let remaining = requested.intersection(after.connectionIDs).count
+        return ReconnectResult(closed: requested.count - remaining, skipped: plan.count - requested.count,
+                               remaining: remaining)
+    }
+
+    package func read(_ target: ClashTarget) throws -> ClashSelection? {
+        if let transport {
+            return try read(target, rules: activeRules(transport), groups: groupData())
+        }
+        return selection(target, current: simulated[target] ?? "PASS",
+                         options: ["PASS", "DIRECT", "节点选择", "影音服务", "自动选择", "示例 · 东京", "示例 · 新加坡"])
+    }
+
+    private func read(_ target: ClashTarget, rules: Rules, groups: Groups) throws -> ClashSelection? {
+        let references = rules.rules.filter { $0.proxy == target.group }
+        if references.isEmpty && groups.proxies[target.group] == nil { return nil }
+        guard references.count == 1, let rule = references.first, rule.type == "ProcessPathRegex",
+              rule.payload == target.pattern, rule.extra?.disabled != true,
+              let group = groups.proxies[target.group], group.type == "Selector",
+              let selected = group.now, let choices = group.all, choices.contains(selected),
+              choices.starts(with: ["PASS", "DIRECT"]),
+              !choices.contains(where: { $0.hasPrefix("MacRewind-") || $0 == "GLOBAL" }) else {
+            throw ClashError.conflict
+        }
+        // GLOBAL normally lists every group. A shared route must never be changed via an app selector.
+        for (name, other) in groups.proxies where name != target.group {
+            if other.now == target.group || (name != "GLOBAL" && other.all?.contains(target.group) == true) {
+                throw ClashError.conflict
+            }
+        }
+        return selection(target, current: selected, options: choices)
+    }
+
+    private func selection(_ target: ClashTarget, current: String, options: [String]) -> ClashSelection {
+        let prior = previous[target]
+        let undo = prior?.to == current ? prior?.from : nil
+        return ClashSelection(target: target, current: current, options: options,
+                              undo: undo.flatMap { options.contains($0) ? $0 : nil })
+    }
+
+    package func change(_ expected: ClashSelection, to choice: String, confirmed: Bool) throws -> ClashSelection {
+        guard confirmed else { throw ClashError.cancelled }
+        let target = expected.target
+        guard choice != expected.current, expected.options.contains(choice),
+              try read(target) == expected else { throw ClashError.conflict }
+
+        let last = previous[target]
+        previous[target] = (expected.current, choice)
+        if let transport {
+            let body = try JSONEncoder().encode(["name": choice])
+            do {
+                _ = try transport.request(method: "PUT", path: "/proxies/" + target.group, body: body)
+            } catch let error as ClashError where error == .denied || error == .rejected || error == .missing {
+                previous[target] = last
+                throw error
+            } catch { throw ClashError.unverified }
+        } else {
+            simulated[target] = choice
+        }
+        guard let verified = try? read(target), verified.current == choice else { throw ClashError.unverified }
+        checks[target] = RouteCheck(choice: choice)
+        return verified
+    }
+}

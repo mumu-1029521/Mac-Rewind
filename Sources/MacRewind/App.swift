@@ -1,0 +1,340 @@
+import SwiftUI
+import RewindCore
+import DiffEngine
+
+@main
+struct RewindApp: App {
+    @NSApplicationDelegateAdaptor(NetworkMenu.self) private var network
+
+    var body: some Scene {
+        Window("Mac Rewind", id: "main") {
+            Dashboard(network: network)
+                .frame(minWidth: 880, minHeight: 560)
+                .preferredColorScheme(CommandLine.arguments.contains("--demo") &&
+                                      CommandLine.arguments.contains("--dark") ? .dark : nil)
+                .environment(\.locale, Locale(identifier: "zh_CN"))
+                .onAppear {
+                    NSApp.setActivationPolicy(.regular)
+                    NSApp.activate(ignoringOtherApps: true)
+                }
+        }
+        .defaultSize(width: 1040, height: 680)
+        .windowToolbarStyle(.unified)
+        .commands {
+            CommandGroup(after: .sidebar) {
+                Button("菜单栏快捷操作") { network.toggle() }
+                    .keyboardShortcut("m", modifiers: [.command, .shift])
+            }
+        }
+    }
+}
+
+extension RewindCore.Category {
+    var icon: String {
+        switch self {
+        case .proxy: return "network"
+        case .dns: return "server.rack"
+        case .startup: return "power"
+        case .app: return "square.grid.2x2"
+        }
+    }
+}
+
+extension Change {
+    func matches(_ term: String) -> Bool {
+        term.isEmpty || [item.name, label, old, new, item.value.category.rawValue]
+            .contains { $0.localizedCaseInsensitiveContains(term) }
+    }
+}
+
+@MainActor
+struct Dashboard: View {
+    @Bindable var network: NetworkMenu
+    @Environment(\.openWindow) private var openWindow
+    @State private var session = Session()
+    @State private var selection = Set<Entry.ID>()
+    @State private var anchor: Entry.ID?
+    @State private var category: RewindCore.Category?
+    @State private var pinnedOnly = false
+    @State private var search = ""
+    @FocusState private var searching: Bool
+    @State private var showSnapshot = false
+    @State private var clearing = false
+    @State private var showBackups = false
+    @State private var columns: NavigationSplitViewVisibility = .all
+
+    private var results: [Entry] {
+        let term = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        return session.history.compactMap { event -> Entry? in
+            if pinnedOnly && !event.snapshot.pinned { return nil }
+            if event.changes.isEmpty {
+                return category == nil && (term.isEmpty || "基线快照".contains(term)) ? event : nil
+            }
+            let rows = event.changes.filter { row in
+                if let category, row.item.value.category != category { return false }
+                return row.matches(term)
+            }
+            return rows.isEmpty ? nil : Entry(event.snapshot, rows)
+        }
+    }
+
+    var body: some View {
+        let entries = results
+        Group {
+            if session.history.isEmpty {
+                VStack(spacing: 0) {
+                    VStack(spacing: 20) {
+                        WelcomeView(canCapture: session.store != nil && !session.busy, capture: capture)
+                        timerSwitch.fixedSize()
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color(nsColor: .textBackgroundColor))
+                    statusBar
+                }
+                .navigationSubtitle(session.demo ? "演示模式" : "")
+                .toolbar {
+                    ToolbarItemGroup(placement: .primaryAction) {
+                        connectionsButton
+                        ClashGroupsButton(demo: session.demo)
+                    }
+                    if !session.backups.isEmpty {
+                        ToolbarItemGroup(placement: .primaryAction) {
+                            backupsButton
+                            historyMenu
+                        }
+                    }
+                }
+            } else {
+                browser(entries)
+            }
+        }
+        .onChange(of: entries.map(\.id), initial: true) { _, keys in
+            let visible = selection.intersection(keys)
+            selection = visible.isEmpty ? Set(keys.prefix(1)) : visible
+        }
+        .onChange(of: selection) { previous, ids in
+            if ids.count < 2 {
+                anchor = ids.first
+            } else if ids.count > 2 {
+                let added = ids.subtracting(previous)
+                if let anchor, ids.contains(anchor), added.count == 1, let next = added.first {
+                    selection = [anchor, next]
+                } else if let first = entries.first(where: { ids.contains($0.id) }),
+                          let last = entries.last(where: { ids.contains($0.id) }) {
+                    if anchor != last.id { anchor = first.id }
+                    selection = [first.id, last.id]
+                }
+            }
+        }
+        .onChange(of: session.history.first?.id) { previous, latest in
+            if selection.count == 1, selection.first == previous, let latest, latest == entries.first?.id {
+                selection = [latest]
+            }
+        }
+        .onChange(of: search) { _, _ in showSnapshot = false }
+        .onChange(of: category) { _, _ in showSnapshot = false }
+        .background {
+            if selection.count < 2 {
+                Button("搜索时间线") {
+                    columns = .all
+                    searching = true
+                }.keyboardShortcut("f").hidden()
+            }
+        }
+        .task(id: session.timed) {
+            guard session.timed else { return }
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(300)) } catch { return }
+                if session.timed { await session.capture() }
+            }
+        }
+        .task {
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(3600)) } catch { return }
+                session.refresh()
+            }
+        }
+        .alert(session.demo ? "清空演示数据？" : "清空所有本地历史？", isPresented: $clearing) {
+            Button("取消", role: .cancel) {}
+            Button("清空", role: .destructive) {
+                session.clear()
+                resetFilters()
+            }
+        } message: {
+            Text(session.demo ? "重新打开演示模式即可恢复示例数据。" : "重要快照和恢复备份也会删除，定时采集将关闭。此操作无法撤销。")
+        }
+        .sheet(isPresented: $showBackups) { BackupList(session: session) }
+        .onAppear { network.install(openWindow) }
+        .sheet(isPresented: $network.presented) { ConnectionsSheet(network: network) }
+    }
+
+    private func browser(_ entries: [Entry]) -> some View {
+        // History is newest first, independent of the order of the two clicks.
+        let selected = entries.filter { selection.contains($0.id) }
+        let current = selected.first ?? entries.first
+        let earlier = selected.count > 1 ? selected.last?.snapshot : nil
+        return NavigationSplitView(columnVisibility: $columns) {
+            VStack(spacing: 0) {
+                filters
+                Timeline(entries: entries, selection: $selection, pin: session.pin)
+                sidebarFooter
+            }
+            .navigationSplitViewColumnWidth(min: 250, ideal: 280, max: 360)
+        } detail: {
+            VStack(spacing: 0) {
+                if let earlier, let current {
+                    let changes = Diff.compare(earlier.items, current.snapshot.items)
+                    SnapshotDetail(event: Entry(current.snapshot, changes), full: false, session: session, earlierDate: earlier.date)
+                        .id([earlier.id, current.id])
+                } else if let current {
+                    SnapshotDetail(event: current, full: showSnapshot || current.changes.isEmpty,
+                                   session: session)
+                        .id(current.id)
+                } else {
+                    ContentUnavailableView {
+                        Label(pinnedOnly && search.isEmpty && category == nil ? "还没有重要快照" : "未找到匹配的记录",
+                              systemImage: pinnedOnly ? "star" : "magnifyingglass")
+                    } actions: {
+                        Button("显示全部快照", action: resetFilters)
+                    }
+                }
+                statusBar
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .navigationTitle("Mac Rewind")
+            .navigationSubtitle(session.demo ? "演示模式" : "")
+            .toolbar {
+                if let current, !current.changes.isEmpty, earlier == nil {
+                    ToolbarItem(placement: .principal) {
+                        Picker("查看方式", selection: $showSnapshot) {
+                            Text("变化对比").tag(false)
+                            Text("完整快照").tag(true)
+                        }.pickerStyle(.segmented).labelsHidden().frame(width: 172)
+                    }
+                }
+                ToolbarItemGroup(placement: .primaryAction) {
+                    Button(action: capture) {
+                        Label("检测变化", systemImage: "camera").labelStyle(.titleAndIcon)
+                    }.keyboardShortcut("r").disabled(session.busy || session.store == nil)
+                    ClashGroupsButton(demo: session.demo)
+                    backupsButton
+                    if earlier != nil, let current {
+                        Button("结束对比") { selection = [anchor ?? current.id] }
+                    } else if let current, let first = entries.first, let last = entries.last, first.id != last.id {
+                        let target = current.id == last.id ? first : last
+                        let title = target.id == first.id ? "与最新对比" : (target.changes.isEmpty ? "与基线对比" : "与最早对比")
+                        Button(title) { selection = [current.id, target.id] }
+                            .help("对比当前列表中的快照，也可以按住 ⌘ 选择两条记录")
+                    }
+                }
+            }
+        }
+        .navigationSplitViewStyle(.balanced)
+    }
+
+    @ViewBuilder private var statusBar: some View {
+        if session.busy || !session.message.isEmpty {
+            Divider()
+            HStack {
+                if session.busy { ProgressView().controlSize(.small) }
+                Text(session.busy ? "正在读取配置…" : session.message)
+                    .font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+                Spacer()
+                if !session.busy {
+                    Button { session.message = "" } label: { Image(systemName: "xmark") }
+                        .buttonStyle(.plain).help("关闭提示")
+                }
+            }.padding(.horizontal, 18).padding(.vertical, 8)
+        }
+    }
+
+    private var filters: some View {
+        VStack(spacing: 12) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                TextField("搜索变化", text: $search).textFieldStyle(.plain).focused($searching)
+                    .onExitCommand { search = ""; searching = false }
+                if !search.isEmpty {
+                    Button { search = "" } label: { Image(systemName: "xmark.circle.fill") }
+                        .buttonStyle(.plain).foregroundStyle(.secondary).help("清除搜索")
+                }
+            }.padding(.horizontal, 8).frame(height: 28)
+                .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 6))
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(searching ? Color.accentColor : .clear, lineWidth: 2))
+            HStack {
+                Menu {
+                    Picker("配置类型", selection: $category) {
+                        Text("全部类型").tag(nil as RewindCore.Category?)
+                        ForEach(RewindCore.Category.allCases, id: \.self) { kind in
+                            Label(kind.rawValue, systemImage: kind.icon).tag(Optional(kind))
+                        }
+                    }.pickerStyle(.inline).labelsHidden()
+                } label: {
+                    HStack(spacing: 5) {
+                        Text(category?.rawValue ?? "全部类型").fontWeight(.medium)
+                        Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
+                    }
+                }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                Spacer()
+                Button { pinnedOnly.toggle() } label: {
+                    Label("重要快照", systemImage: pinnedOnly ? "star.fill" : "star")
+                        .foregroundStyle(pinnedOnly ? Color.accentColor : .secondary)
+                }.buttonStyle(.plain).help(pinnedOnly ? "显示所有快照" : "仅显示重要快照")
+            }.font(.callout)
+        }.padding(.horizontal, 16).padding(.top, 10).padding(.bottom, 8)
+    }
+
+    private var timerSwitch: some View {
+        Toggle("每 5 分钟采集", isOn: $session.timed)
+            .toggleStyle(.switch).controlSize(.small)
+            .disabled(session.store == nil).help("仅在本次运行期间采集")
+    }
+
+    private var backupsButton: some View {
+        Button { showBackups = true } label: {
+            Label("恢复备份", systemImage: "clock.arrow.circlepath")
+        }.disabled(session.backups.isEmpty).help("恢复备份")
+    }
+
+    private var connectionsButton: some View {
+        Button { network.presented = true } label: {
+            Label("规则中心", systemImage: "network").labelStyle(.titleAndIcon)
+        }
+        .keyboardShortcut("n", modifiers: [.command, .shift])
+        .help("应用网络规则中心 · 查看连接和调整应用策略")
+    }
+
+    private var historyMenu: some View {
+        Menu {
+            Text("普通快照与备份保留 30 天")
+            Text("重要快照会一直保留")
+            Divider()
+            Button("清空历史…", role: .destructive) { clearing = true }
+                .disabled(session.busy || session.store == nil)
+        } label: {
+            Image(systemName: "gearshape").font(.system(size: 15))
+        }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("管理历史")
+    }
+
+    private var sidebarFooter: some View {
+        VStack(spacing: 0) {
+            Divider()
+            HStack(spacing: 8) {
+                timerSwitch
+                Spacer(minLength: 0)
+                connectionsButton.buttonStyle(.borderless).controlSize(.small)
+                historyMenu
+            }.padding(.horizontal, 16).frame(height: 46)
+        }
+    }
+
+    private func resetFilters() {
+        category = nil
+        pinnedOnly = false
+        search = ""
+    }
+
+    private func capture() {
+        Task { await session.capture() }
+    }
+}

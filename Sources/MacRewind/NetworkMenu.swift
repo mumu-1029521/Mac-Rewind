@@ -5,12 +5,13 @@ import ClashControl
 @MainActor @Observable
 final class NetworkMenu: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     enum Tool: Hashable, Identifiable {
-        case diagnostics, scenes(UUID?), alerts
+        case diagnostics, scenes(UUID?), alerts, traffic
         var id: Self { self }
     }
 
     let demo = CommandLine.arguments.contains("--demo")
     let session: Session
+    let recorder: TrafficRecorder
     let alerts: NetworkAlerts
     var requestedSnapshot: UUID?
     var requestedAlert: UUID?
@@ -31,6 +32,7 @@ final class NetworkMenu: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     override init() {
         session = Session(demo: demo)
+        recorder = TrafficRecorder(store: session.store, demo: demo)
         alerts = NetworkAlerts(session: session)
         controller = ClashController(demo: demo)
         temporary = TemporaryRouting(controller: controller, demo: demo)
@@ -82,6 +84,7 @@ final class NetworkMenu: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             status.button?.toolTip = label
         }
         alerts.start()
+        recorder.start()
         Task { [weak self] in
             while self != nil {
                 do { try await Task.sleep(for: .seconds(3600)) } catch { return }

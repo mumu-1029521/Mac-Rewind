@@ -25,6 +25,7 @@ struct ConnectionsSheet: View {
     @State private var showProxies = false
     @State private var routing: RouteEditor?
     @State private var diagnosing: DiagnosisSubject?
+    @State private var historyFocus: TrafficSubject?
     @State private var routes: ApplicationRoutes?
     @State private var matches = [SocketRow: ClashRoute]()
     @State private var targets = [Int32: ClashTarget]()
@@ -191,7 +192,7 @@ struct ConnectionsSheet: View {
         .task(id: refreshNeeded) {
             while refreshNeeded && !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(2)) } catch { return }
-                if !reading && !switching && routing == nil && diagnosing == nil && pending == nil { refreshID += 1 }
+                if !reading && !switching && routing == nil && diagnosing == nil && historyFocus == nil && pending == nil { refreshID += 1 }
             }
         }
     }
@@ -213,6 +214,8 @@ struct ConnectionsSheet: View {
                 }
                 Toggle("实时流量", isOn: $automatic).toggleStyle(.switch).controlSize(.small)
                     .help("每 2 秒刷新连接和流量，仅在本窗口打开时运行")
+                Button("流量历史", systemImage: "chart.bar") { historyFocus = .all }
+                    .disabled(switching)
                 Button { refreshID += 1 } label: {
                     Label("刷新", systemImage: "arrow.clockwise")
                 }.keyboardShortcut("r").disabled(reading || switching)
@@ -284,6 +287,9 @@ struct ConnectionsSheet: View {
         }
         .frame(width: 980, height: 600)
         .interactiveDismissDisabled(switching)
+        .sheet(item: $historyFocus) { subject in
+            TrafficHistorySheet(recorder: network.recorder, focus: subject)
+        }
         .sheet(isPresented: Binding(get: { network.manageTemporary }, set: { network.manageTemporary = $0 }),
                onDismiss: { refreshID += 1 }) {
             TemporaryRoutesSheet(network: network)
@@ -368,6 +374,8 @@ struct ConnectionsSheet: View {
                 Text(demo ? "Mac Rewind · 演示" : "Mac Rewind").font(.headline)
                 Spacer()
                 if reading || switching { ProgressView().controlSize(.small) }
+                Button("流量历史", systemImage: "chart.bar") { network.openTool(.traffic) }
+                    .disabled(switching || pending != nil || network.presented || network.tool != nil)
                 Button { refreshID += 1 } label: { Image(systemName: "arrow.clockwise") }
                     .help("刷新").disabled(reading || switching)
             }
@@ -546,7 +554,16 @@ struct ConnectionsSheet: View {
         }.padding(.horizontal, 20).padding(.vertical, 3)
             .background(open ? Color.accentColor.opacity(0.075) : Color.clear)
             .contextMenu {
-                if app.isApplication { diagnosisButton(app) }
+                if app.isApplication {
+                    diagnosisButton(app)
+                    Button("查看流量历史", systemImage: "chart.bar") {
+                        if let id = targets[app.id]?.id ?? NSRunningApplication(processIdentifier: app.id)?.bundleIdentifier {
+                            historyFocus = TrafficSubject(id: id, name: app.name)
+                        } else {
+                            notice = "无法识别应用包标识，请刷新后重试。"
+                        }
+                    }
+                }
             }
     }
 

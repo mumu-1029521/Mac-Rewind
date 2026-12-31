@@ -96,14 +96,11 @@ struct Dashboard: View {
                     ToolbarItemGroup(placement: .primaryAction) {
                         networkTools
                         alertButton
+                        trafficButton
                         connectionsButton
                         ClashGroupsButton(demo: session.demo)
-                    }
-                    if !session.backups.isEmpty {
-                        ToolbarItemGroup(placement: .primaryAction) {
-                            backupsButton
-                            historyMenu
-                        }
+                        if !session.backups.isEmpty { backupsButton }
+                        historyMenu
                     }
                 }
             } else {
@@ -168,11 +165,13 @@ struct Dashboard: View {
             Button("取消", role: .cancel) {}
             Button("清空", role: .destructive) {
                 guard session.clear() else { return }
+                network.recorder.didClear()
                 network.alerts.clear()
+                session.message = "本地历史已清空，定时采集、变更提醒和流量记录已关闭。"
                 resetFilters()
             }
         } message: {
-            Text(session.demo ? "重新打开演示模式即可恢复示例数据。" : "重要快照、恢复备份和网络提醒也会删除，定时采集和变更提醒将关闭。此操作无法撤销。")
+            Text(session.demo ? "演示流量也会清空。重新打开演示模式即可恢复示例数据。" : "将删除全部快照、恢复备份、网络提醒和流量历史，并关闭定时采集、变更提醒和流量记录。此操作无法撤销。")
         }
         .sheet(isPresented: $showBackups) { BackupList(session: session) }
         .onAppear { network.install(openWindow) }
@@ -182,6 +181,7 @@ struct Dashboard: View {
             case .diagnostics: DiagnosticsSheet(session: session, controller: network.controller)
             case .scenes(let id): ScenesSheet(network: network, selected: id)
             case .alerts: NetworkAlertsSheet(network: network)
+            case .traffic: TrafficHistorySheet(recorder: network.recorder)
             }
         }
     }
@@ -342,6 +342,13 @@ struct Dashboard: View {
         .help("网络配置变更提醒 · ⇧⌘A")
     }
 
+    private var trafficButton: some View {
+        Button("流量历史", systemImage: "chart.bar", action: { network.tool = .traffic })
+            .labelStyle(.titleAndIcon)
+            .keyboardShortcut("t", modifiers: [.command, .shift])
+            .help("应用流量排行与收发趋势 · ⇧⌘T")
+    }
+
     private var historyMenu: some View {
         Menu {
             Text("普通快照与备份保留 30 天")
@@ -359,7 +366,10 @@ struct Dashboard: View {
             Divider()
             HStack(spacing: 12) { networkTools }
                 .frame(maxWidth: .infinity).padding(.top, 12)
-            alertButton.buttonStyle(.borderless).padding(.top, 10)
+            HStack(spacing: 16) {
+                alertButton
+                trafficButton
+            }.buttonStyle(.borderless).padding(.top, 10)
             HStack(spacing: 8) {
                 timerSwitch
                 Spacer(minLength: 0)

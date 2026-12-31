@@ -3,6 +3,33 @@ import Security
 import SystemConfiguration
 
 package enum ConnectionReader {
+    static func historySample(demo: Bool) throws -> (apps: [ApplicationConnections], identifiers: [Int32: String],
+                                                     starts: [Int32: UInt64]) {
+        let began = UInt64(Date().timeIntervalSince1970 * 1_000_000)
+        let apps = try read(demo: demo).apps.filter { $0.isApplication && !$0.connections.isEmpty }
+        var identifiers = [Int32: String]()
+        var starts = [Int32: UInt64]()
+        for app in apps {
+            if demo {
+                identifiers[app.id] = "org.example.app\(app.id)"
+            } else {
+                guard let running = NSRunningApplication(processIdentifier: app.id), !running.isTerminated,
+                      running.localizedName == app.name, let id = running.bundleIdentifier else { continue }
+                identifiers[app.id] = id
+            }
+            // Discard PIDs that were recycled during sampling, including embedded helpers.
+            for pid in Set(app.connections.map(\.socket.pid)).union([app.id]) {
+                if demo { starts[pid] = 1; continue }
+                var info = proc_bsdinfo()
+                let size = Int32(MemoryLayout<proc_bsdinfo>.stride)
+                guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { continue }
+                let started = info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec
+                if started > 0 && started <= began { starts[pid] = started }
+            }
+        }
+        return (apps, identifiers, starts)
+    }
+
     package static func read(demo: Bool) throws -> ConnectionReport {
         if demo { return try sample() }
         let rows = try NetTop.read()

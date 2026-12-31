@@ -4,9 +4,12 @@ import RewindCore
 import DiffEngine
 
 public enum StorageError: Error { case unsafePath, unavailable, invalidData }
+package enum TrafficLockError: Error, Equatable { case busy }
 
 public final class History {
     private let db: OpaquePointer
+    private let directory: URL?
+    private var trafficLock: Int32?
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
 
@@ -38,6 +41,7 @@ public final class History {
     }
 
     public init(directory: URL? = nil) throws {
+        self.directory = directory
         let path = try directory.map(Self.secureFile) ?? ":memory:"
         var connection: OpaquePointer?
         let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOFOLLOW
@@ -57,10 +61,19 @@ public final class History {
                 id TEXT PRIMARY KEY, time REAL NOT NULL, pinned INTEGER NOT NULL,
                 items TEXT NOT NULL, changes TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS traffic (
+                hour INTEGER NOT NULL, bundle TEXT NOT NULL, name TEXT NOT NULL,
+                received INTEGER NOT NULL CHECK(typeof(received) = 'integer' AND received >= 0),
+                sent INTEGER NOT NULL CHECK(typeof(sent) = 'integer' AND sent >= 0),
+                PRIMARY KEY(hour, bundle)
+            ) WITHOUT ROWID;
             """)
     }
 
-    deinit { sqlite3_close(db) }
+    deinit {
+        endTrafficRecording()
+        sqlite3_close(db)
+    }
 
     private func run(_ sql: String) throws {
         guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else { throw StorageError.unavailable }
@@ -135,6 +148,103 @@ public final class History {
 }
 
 extension History {
+    package func beginTrafficRecording() throws {
+        guard let directory, trafficLock == nil else { return }
+        let folder = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard folder >= 0 else { throw StorageError.unsafePath }
+        defer { close(folder) }
+        var info = stat()
+        guard fstat(folder, &info) == 0, info.st_uid == geteuid(), info.st_mode & 0o077 == 0 else {
+            throw StorageError.unsafePath
+        }
+        // Use a separate lock file so the scene directory and SQLite keep their own locking semantics.
+        let fd = openat(folder, "traffic.lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0o600)
+        guard fd >= 0 else { throw StorageError.unsafePath }
+        guard fstat(fd, &info) == 0, info.st_uid == geteuid(), info.st_nlink == 1,
+              info.st_mode & S_IFMT == S_IFREG, fchmod(fd, 0o600) == 0 else {
+            close(fd)
+            throw StorageError.unsafePath
+        }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+            let failure = errno
+            close(fd)
+            if failure == EWOULDBLOCK { throw TrafficLockError.busy }
+            throw StorageError.unavailable
+        }
+        trafficLock = fd
+    }
+
+    package func endTrafficRecording() {
+        if let trafficLock { close(trafficLock) }
+        trafficLock = nil
+    }
+
+    private func withTrafficLock(_ action: () throws -> Void) throws {
+        let alreadyLocked = trafficLock != nil
+        try beginTrafficRecording()
+        defer { if !alreadyLocked { endTrafficRecording() } }
+        try action()
+    }
+
+    package func recordTraffic(_ buckets: [TrafficBucket]) throws {
+        guard !buckets.isEmpty else { return }
+        try withTrafficLock { try appendTraffic(buckets) }
+    }
+
+    private func appendTraffic(_ buckets: [TrafficBucket]) throws {
+        try run("BEGIN IMMEDIATE")
+        do {
+            for bucket in buckets {
+                let usage = bucket.usage
+                guard usage.isValid, let hour = Int64(exactly: bucket.start.timeIntervalSince1970) else {
+                    throw StorageError.invalidData
+                }
+                guard usage.received != 0 || usage.sent != 0 else { continue }
+                try query("""
+                    INSERT INTO traffic(hour,bundle,name,received,sent) VALUES(?,?,?,?,?)
+                    ON CONFLICT(hour,bundle) DO UPDATE SET name=excluded.name,
+                        received=received+excluded.received, sent=sent+excluded.sent
+                    """, [String(hour), usage.bundleID, usage.name, String(usage.received), String(usage.sent)])
+            }
+            try run("COMMIT")
+        } catch {
+            try? run("ROLLBACK")
+            throw error
+        }
+    }
+
+    package func traffic(from start: Date, until end: Date) throws -> [TrafficBucket] {
+        guard start.timeIntervalSince1970.isFinite, end.timeIntervalSince1970.isFinite else {
+            throw StorageError.invalidData
+        }
+        var result = [TrafficBucket]()
+        var validatedNames = [String: String]()
+        try query("""
+            SELECT hour,bundle,name,received,sent FROM traffic
+            WHERE hour >= ? AND hour < ? ORDER BY hour,bundle
+            """, [String(start.timeIntervalSince1970), String(end.timeIntervalSince1970)]) { stmt in
+            guard sqlite3_column_type(stmt, 0) == SQLITE_INTEGER,
+                  sqlite3_column_type(stmt, 3) == SQLITE_INTEGER,
+                  sqlite3_column_type(stmt, 4) == SQLITE_INTEGER else { throw StorageError.invalidData }
+            let date = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 0))
+            let usage = TrafficUsage(bundleID: try column(stmt, 1), name: try column(stmt, 2),
+                                     received: sqlite3_column_int64(stmt, 3), sent: sqlite3_column_int64(stmt, 4))
+            guard usage.received >= 0, usage.sent >= 0 else { throw StorageError.invalidData }
+            if validatedNames[usage.bundleID] != usage.name {
+                guard usage.isValid else { throw StorageError.invalidData }
+                validatedNames[usage.bundleID] = usage.name
+            }
+            result.append(TrafficBucket(start: date, usage: usage))
+        }
+        return result
+    }
+
+    package func clearTraffic() throws {
+        try withTrafficLock { try run("DELETE FROM traffic") }
+    }
+}
+
+extension History {
     public func pin(_ id: UUID, _ value: Bool) throws {
         try query("UPDATE snapshots SET pinned=? WHERE id=?", [value ? "1" : "0", id.uuidString])
     }
@@ -143,11 +253,18 @@ extension History {
         let cutoff = [String(now.timeIntervalSince1970 - 30 * 86400)]
         try query("DELETE FROM snapshots WHERE pinned=0 AND time < ?", cutoff)
         try query("DELETE FROM backups WHERE time < ?", cutoff)
+        let calendar = Calendar.current
+        guard let oldest = calendar.date(byAdding: .day, value: -29, to: now) else {
+            throw StorageError.invalidData
+        }
+        try query("DELETE FROM traffic WHERE hour < ?", [String(calendar.startOfDay(for: oldest).timeIntervalSince1970)])
     }
 
     public func clear() throws {
-        do { try run("BEGIN IMMEDIATE; DELETE FROM snapshots; DELETE FROM backups; COMMIT") }
-        catch { try? run("ROLLBACK"); throw error }
+        try withTrafficLock {
+            do { try run("BEGIN IMMEDIATE; DELETE FROM snapshots; DELETE FROM backups; DELETE FROM traffic; COMMIT") }
+            catch { try? run("ROLLBACK"); throw error }
+        }
     }
 
     public func save(_ backup: Backup) throws {

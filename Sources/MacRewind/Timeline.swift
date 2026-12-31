@@ -72,10 +72,13 @@ struct SnapshotDetail: View {
     let event: Entry
     let full: Bool
     let session: Session
-    var earlierDate: Date?
-    @State private var preview: Item?
+    var earlier: Snapshot?
+    @State private var preview: RestoreSheet.Source?
     @State private var filter = ""
     @FocusState private var filtering: Bool
+
+    private static let timestamp = Date.FormatStyle.dateTime.year().month(.twoDigits).day(.twoDigits)
+        .hour(.twoDigits(amPM: .omitted)).minute(.twoDigits).second(.twoDigits).locale(Locale(identifier: "zh_CN"))
 
     private var visibleItems: [Item] {
         event.snapshot.items.filter { item in
@@ -86,17 +89,15 @@ struct SnapshotDetail: View {
 
     var body: some View {
         Group {
-            if let earlierDate {
-                comparison(from: earlierDate)
+            if let earlier {
+                comparison(from: earlier.date)
             } else {
                 singleSnapshot
             }
         }
         .padding(.horizontal, 28)
         .background(Color(nsColor: .textBackgroundColor))
-        .sheet(item: $preview) { item in
-            RestoreSheet(session: session, source: .snapshot(item))
-        }
+        .sheet(item: $preview) { RestoreSheet(session: session, source: $0) }
     }
 
     private var singleSnapshot: some View {
@@ -129,14 +130,12 @@ struct SnapshotDetail: View {
             if full {
                 configurationList
             } else {
-                changes(event.changes, old: "原值", new: "新值")
+                changes(event.changes, old: "变更前", new: "变更后（所选快照）")
             }
         }
     }
 
     private func comparison(from earlier: Date) -> some View {
-        let format = Date.FormatStyle.dateTime.year().month(.twoDigits).day(.twoDigits)
-            .hour(.twoDigits(amPM: .omitted)).minute(.twoDigits).second(.twoDigits).locale(Locale(identifier: "zh_CN"))
         let term = filter.trimmingCharacters(in: .whitespacesAndNewlines)
         let rows = event.changes.filter { $0.matches(term) }
         return VStack(alignment: .leading, spacing: 0) {
@@ -153,13 +152,13 @@ struct SnapshotDetail: View {
                         }
                 }
             }.padding(.top, 24).padding(.bottom, 22)
-            changes(rows, old: earlier.formatted(format), new: event.snapshot.date.formatted(format))
+            changes(rows, old: "较早快照\n" + earlier.formatted(Self.timestamp),
+                    new: "较新快照\n" + event.snapshot.date.formatted(Self.timestamp))
         }
     }
 
     private func changes(_ rows: [Change], old: String, new: String) -> some View {
         let grouped = Dictionary(grouping: rows, by: { $0.item.value.category })
-        let historical = earlierDate == nil ? Dictionary(uniqueKeysWithValues: event.snapshot.items.map { ($0.id, $0) }) : [:]
         return VStack(spacing: 0) {
             ComparisonLine(label: "配置项", old: old, new: new, heading: true)
             Divider()
@@ -172,7 +171,7 @@ struct SnapshotDetail: View {
                                 let keys = services.keys.sorted()
                                 ForEach(keys, id: \.self) { key in
                                     if let service = services[key], let item = service.first?.item {
-                                        proxyHeading(item, first: key == keys.first, restore: historical[item.id])
+                                        proxyHeading(item, first: key == keys.first)
                                         ForEach(service) { change in
                                             ComparisonLine(label: change.label, old: change.old, new: change.new)
                                             Divider().opacity(0.5)
@@ -228,7 +227,7 @@ struct SnapshotDetail: View {
                             if !group.isEmpty {
                                 if category == .proxy {
                                     ForEach(group) { item in
-                                        proxyHeading(item, first: item.id == group.first?.id, restore: item)
+                                        proxyHeading(item, first: item.id == group.first?.id)
                                         ForEach(Diff.fields(item.value), id: \.0) { pair in
                                             keyValue(pair.0, pair.1)
                                         }
@@ -258,21 +257,50 @@ struct SnapshotDetail: View {
         }
     }
 
-    private func proxyHeading(_ item: Item, first: Bool, restore: Item?) -> some View {
+    private func proxyHeading(_ item: Item, first: Bool) -> some View {
         HStack(spacing: 10) {
-            if first { Label("代理", systemImage: RewindCore.Category.proxy.icon).font(.headline) }
-            Text(item.name).foregroundStyle(.secondary).textSelection(.enabled)
+            if first { Label("代理", systemImage: RewindCore.Category.proxy.icon).font(.headline).fixedSize() }
+            Text(item.name).foregroundStyle(.secondary).textSelection(.enabled).lineLimit(2).help(item.name)
             Spacer(minLength: 6)
-            if let restore, case .proxy(let proxy) = restore.value {
-                if proxy.restorable {
-                    Button("预览恢复…") { preview = restore }
-                        .controlSize(.small).help("预览此快照中的代理设置")
-                } else {
-                    Label("只读", systemImage: "lock").font(.caption).foregroundStyle(.secondary)
-                        .help("自动、需认证、停用或无法完整识别的配置仅供查看")
-                }
+            if full {
+                restoreButton(item, at: event.snapshot.date)
+            } else if !event.snapshot.items.contains(where: { $0.id == item.id }) {
+                readOnly("此服务已移除")
+            } else if let earlier {
+                if let original = earlier.items.first(where: { $0.id == item.id }) {
+                    restoreButton(original, at: earlier.date)
+                } else { readOnly("较早快照中无此服务") }
+            } else if let original = previousProxy(for: item) {
+                restoreButton(original.item, at: original.date)
+            } else {
+                readOnly("无可核对的原代理配置")
             }
         }.padding(.top, 22).padding(.bottom, 8)
+    }
+
+    private func previousProxy(for item: Item) -> (item: Item, date: Date)? {
+        // 筛选会隐藏记录和部分字段。清理过期记录后，相邻快照也可能已不对应原差异。
+        let history = session.history
+        guard let index = history.firstIndex(where: { $0.id == event.id }), index + 1 < history.count else { return nil }
+        let previous = history[index + 1].snapshot
+        guard let original = previous.items.first(where: { $0.id == item.id }),
+              Diff.compare([original], [item]) == history[index].changes.filter({ $0.item.id == item.id }) else { return nil }
+        return (original, previous.date)
+    }
+
+    @ViewBuilder private func restoreButton(_ item: Item, at date: Date) -> some View {
+        if case .proxy(let proxy) = item.value, proxy.restorable {
+            Button("预览恢复到 \(date.formatted(Self.timestamp))…") { preview = .snapshot(item, at: date) }
+                .controlSize(.small).fixedSize()
+                .help("预览此服务在该时间点的完整 HTTP 和 HTTPS 代理设置")
+        } else {
+            readOnly("仅支持免认证的手动代理")
+                .help("自动、需认证、停用或无法完整识别的配置仅供查看")
+        }
+    }
+
+    private func readOnly(_ reason: String) -> some View {
+        Label("只读 · \(reason)", systemImage: "lock").font(.caption).foregroundStyle(.secondary)
     }
 }
 

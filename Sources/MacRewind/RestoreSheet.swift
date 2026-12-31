@@ -62,9 +62,18 @@ private func proxyRows(_ proxy: Proxy) -> [(String, String)] {
 }
 
 struct RestoreSheet: View {
-    enum Source {
-        case snapshot(Item)
+    enum Source: Identifiable {
+        case snapshot(Item, at: Date)
+        case beforeChange(Item, at: Date)
+        case repair(Item)
         case backup(Backup)
+
+        var id: String {
+            switch self {
+            case .snapshot(let item, _), .beforeChange(let item, _), .repair(let item): return item.id
+            case .backup(let backup): return backup.id.uuidString
+            }
+        }
     }
     let session: Session
     let source: Source
@@ -74,9 +83,31 @@ struct RestoreSheet: View {
     @State private var report: Report?
     @State private var fault: String?
     @State private var confirmation = false
-    @State private var undo = false
+    @State private var rollbackDate: Date?
 
-    private var action: String { undo ? "回滚" : "恢复" }
+    private var action: String {
+        if rollbackDate != nil { return "回滚" }
+        if case .repair = source { return "修复" }
+        return "恢复"
+    }
+
+    private var destination: String {
+        func stamp(_ date: Date) -> String {
+            date.formatted(.dateTime.year().month(.twoDigits).day(.twoDigits)
+                .hour(.twoDigits(amPM: .omitted)).minute().second().locale(Locale(identifier: "zh_CN")))
+        }
+        if let rollbackDate { return "回到 \(stamp(rollbackDate)) 操作前的代理设置" }
+        switch source {
+        case let .snapshot(item, date): return "\(item.name) · 恢复到 \(stamp(date)) 的代理设置"
+        case let .beforeChange(item, date): return "\(item.name) · 恢复变更前的代理设置（\(stamp(date)) 检测）"
+        case let .repair(item):
+            guard let plan else { return "\(item.name) · 关闭故障代理" }
+            let protocols = [plan.expected.http != plan.target.http ? "HTTP" : nil,
+                             plan.expected.https != plan.target.https ? "HTTPS" : nil]
+            return "\(item.name) · 关闭 \(protocols.compactMap { $0 }.joined(separator: " / ")) 代理，保留地址和端口。流量可能改为直连。"
+        case let .backup(backup): return "回到 \(stamp(backup.date)) 操作前的代理设置"
+        }
+    }
     private var resultTitle: String {
         switch report?.status {
         case .verified: return "已完成，回读与目标一致"
@@ -94,12 +125,13 @@ struct RestoreSheet: View {
                 Spacer()
                 if session.demo { Text("模拟操作").foregroundStyle(.secondary) }
             }
-            if let plan {
-                HStack(spacing: 10) {
-                    if case .snapshot(let item) = source { Text(item.name) }
-                    Text(plan.service).font(.callout.monospaced()).foregroundStyle(.secondary)
-                        .textSelection(.enabled)
+            VStack(alignment: .leading, spacing: 5) {
+                Text(destination).fontWeight(.medium).fixedSize(horizontal: false, vertical: true)
+                if let plan {
+                    Text("服务 ID  \(plan.service)").font(.callout.monospaced()).foregroundStyle(.secondary)
                 }
+            }.textSelection(.enabled)
+            if let plan {
                 comparison(plan)
             }
             if let fault {
@@ -108,7 +140,7 @@ struct RestoreSheet: View {
                 Label(resultTitle, systemImage: report.status == .verified ? "checkmark.circle.fill" : "exclamationmark.triangle")
                     .foregroundStyle(report.status == .verified ? Color.secondary : .orange)
             } else if checked != nil {
-                Label("当前配置与预览一致", systemImage: "checkmark.circle").foregroundStyle(.secondary)
+                Label("已核对当前配置，尚未写入", systemImage: "checkmark.circle").foregroundStyle(.secondary)
             }
             Divider()
             HStack {
@@ -132,7 +164,7 @@ struct RestoreSheet: View {
                 Button("取消", role: .cancel) {}
                 Button(session.demo ? "确认模拟" + action : "确认" + action, role: .destructive) { execute() }
             } message: {
-                Text(session.demo ? "只会修改内存中的示例配置。" : "将保存本地备份并请求系统授权。此操作可能中断网络连接。")
+                Text(destination + "\n\n" + (session.demo ? "只会修改内存中的示例配置。" : "将保存本地备份并请求系统授权。此操作可能中断网络连接。"))
             }
     }
 
@@ -175,11 +207,21 @@ struct RestoreSheet: View {
         checked = nil
         do {
             switch source {
-            case .snapshot(let item):
+            case .snapshot(let item, _), .beforeChange(let item, _), .repair(let item):
                 guard case .proxy(let target) = item.value else { throw RestoreError.unsupported }
-                plan = try engine.preview(service: item.key, target: target)
+                let candidate = try engine.preview(service: item.key, target: target)
+                if case .repair = source {
+                    // 诊断后代理可能被其他程序改动，修复预览只能关闭故障协议。
+                    let current = candidate.expected
+                    for (before, after) in [(current.http, target.http), (current.https, target.https)] where before != after {
+                        guard before.enabled, after == Endpoint(false, before.host, before.port) else {
+                            throw RestoreError.conflict
+                        }
+                    }
+                }
+                plan = candidate
             case .backup(let backup):
-                undo = true
+                rollbackDate = backup.date
                 plan = try engine.rollback(backup)
             }
         } catch { fault = reason(error) }

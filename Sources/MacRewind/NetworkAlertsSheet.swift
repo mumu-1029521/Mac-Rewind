@@ -18,7 +18,7 @@ struct NetworkAlertsSheet: View {
     let network: NetworkMenu
     @Environment(\.dismiss) private var dismiss
     @State private var selected: UUID?
-    @State private var preview: Item?
+    @State private var preview: RestoreSheet.Source?
     private var alerts: NetworkAlerts { network.alerts }
     private var current: NetworkAlert? { alerts.recent.first { $0.id == selected } ?? alerts.recent.first }
 
@@ -111,7 +111,7 @@ struct NetworkAlertsSheet: View {
         .onChange(of: alerts.recent.first?.id) { _, _ in
             if selected == nil && preview == nil { alerts.markRead() }
         }
-        .sheet(item: $preview) { RestoreSheet(session: network.session, source: .snapshot($0)) }
+        .sheet(item: $preview) { RestoreSheet(session: network.session, source: $0) }
     }
 
     private func subscription(_ title: String, _ category: RewindCore.Category) -> some View {
@@ -131,7 +131,7 @@ struct NetworkAlertsSheet: View {
                             Spacer()
                             if let prior = event.previousProxy(service: key),
                                case .proxy(let value) = prior.value, value.restorable {
-                                Button("预览恢复原代理…") { preview = prior }
+                                Button("预览恢复变更前的代理…") { preview = .beforeChange(prior, at: event.date) }
                                     .controlSize(.small).disabled(network.session.engine == nil)
                             }
                         }.padding(.top, 16)

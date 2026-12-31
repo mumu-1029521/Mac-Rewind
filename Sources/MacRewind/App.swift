@@ -94,6 +94,7 @@ struct Dashboard: View {
                 .navigationSubtitle(session.demo ? "演示模式" : "")
                 .toolbar {
                     ToolbarItemGroup(placement: .primaryAction) {
+                        networkTools
                         connectionsButton
                         ClashGroupsButton(demo: session.demo)
                     }
@@ -166,6 +167,12 @@ struct Dashboard: View {
         .sheet(isPresented: $showBackups) { BackupList(session: session) }
         .onAppear { network.install(openWindow) }
         .sheet(isPresented: $network.presented) { ConnectionsSheet(network: network) }
+        .sheet(item: $network.tool) { tool in
+            switch tool {
+            case .diagnostics: DiagnosticsSheet(session: session, controller: network.controller)
+            case .scenes(let id): ScenesSheet(network: network, selected: id)
+            }
+        }
     }
 
     private func browser(_ entries: [Entry]) -> some View {
@@ -296,6 +303,17 @@ struct Dashboard: View {
         }.disabled(session.backups.isEmpty).help("恢复备份")
     }
 
+    @ViewBuilder private var networkTools: some View {
+        Button("网络诊断", systemImage: "waveform.path.ecg") { network.tool = .diagnostics }
+            .labelStyle(.titleAndIcon)
+            .keyboardShortcut("d", modifiers: [.command, .shift])
+            .help("一键检查网络配置和本机代理 · ⇧⌘D")
+        Button("网络场景", systemImage: "square.stack.3d.up") { network.tool = .scenes(nil) }
+            .labelStyle(.titleAndIcon)
+            .keyboardShortcut("s", modifiers: [.command, .shift])
+            .help("管理和切换应用分流场景 · ⇧⌘S")
+    }
+
     private var connectionsButton: some View {
         Button { network.presented = true } label: {
             Label("规则中心", systemImage: "network").labelStyle(.titleAndIcon)
@@ -319,6 +337,8 @@ struct Dashboard: View {
     private var sidebarFooter: some View {
         VStack(spacing: 0) {
             Divider()
+            HStack(spacing: 12) { networkTools }
+                .frame(maxWidth: .infinity).padding(.top, 12)
             HStack(spacing: 8) {
                 timerSwitch
                 Spacer(minLength: 0)

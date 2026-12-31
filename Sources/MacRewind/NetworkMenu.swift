@@ -4,8 +4,15 @@ import ClashControl
 
 @MainActor @Observable
 final class NetworkMenu: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+    enum Tool: Hashable, Identifiable {
+        case diagnostics, scenes(UUID?)
+        var id: Self { self }
+    }
+
     let demo = CommandLine.arguments.contains("--demo")
     let controller: ClashController
+    let library: SceneLibrary
+    var tool: Tool?
     var pinned = Set<ClashTarget>()
     var presented = false
     var focus: ClashTarget?
@@ -17,6 +24,7 @@ final class NetworkMenu: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     override init() {
         controller = ClashController(demo: demo)
+        library = SceneLibrary(demo: demo)
         super.init()
     }
 
@@ -57,6 +65,13 @@ final class NetworkMenu: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         focus = target
         revision += 1
         presented = true
+    }
+
+    func openTool(_ tool: Tool) {
+        popover.performClose(nil)
+        openWindow?(id: "main")
+        NSApp.activate(ignoringOtherApps: true)
+        self.tool = tool
     }
 
     func togglePin(_ target: ClashTarget) {

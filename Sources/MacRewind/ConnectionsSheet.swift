@@ -302,6 +302,22 @@ struct ConnectionsSheet: View {
                 Text(proxySummary(report.proxies)).lineLimit(1).font(.callout).help(proxySummary(report.proxies))
             }
             Divider()
+            HStack {
+                Button { network.openTool(.diagnostics) } label: {
+                    Label("网络诊断", systemImage: "waveform.path.ecg")
+                }
+                Menu {
+                    if !network.library.readFailed {
+                        ForEach(network.library.scenes) { scene in
+                            Button(scene.name) { network.openTool(.scenes(scene.id)) }
+                        }
+                        Divider()
+                    }
+                    Button("管理场景…") { network.openTool(.scenes(nil)) }
+                } label: {
+                    Label("网络场景", systemImage: "square.stack.3d.up")
+                }.fixedSize()
+            }.disabled(switching || pending != nil || network.presented || network.tool != nil)
             if case let .policy(change) = pending {
                 Text("仅切换「\(change.selection.target.name)」？").font(.headline)
                 Text(policy(change.selection.current) + " → " + policy(change.group))

@@ -20,13 +20,15 @@ struct WelcomeView: View {
                     .font(.system(size: 65, weight: .light))
                     .foregroundStyle(.secondary)
             }.frame(width: 100, height: 100).accessibilityHidden(true)
-            Text("还没有快照").font(.title2.weight(.semibold)).padding(.top, 18)
-            Text("代理、DNS、启动项和应用版本仅保存在本机。")
+            Text("记录当前配置").font(.title2.weight(.semibold)).padding(.top, 18)
+            Text("保存第一份快照，之后就能对比代理、DNS、启动项和应用版本的变化。快照仅保存在本机。")
                 .multilineTextAlignment(.center).foregroundStyle(.secondary)
-                .frame(maxWidth: 300).lineSpacing(3).padding(.top, 8)
+                .frame(maxWidth: 340).lineSpacing(3).padding(.top, 8)
             Button("创建基线快照", action: capture)
                 .buttonStyle(.borderedProminent).controlSize(.large)
                 .disabled(!canCapture).padding(.top, 22)
+            Text("仅支持恢复符合条件的手动 HTTP / HTTPS 代理。")
+                .font(.callout).foregroundStyle(.secondary).padding(.top, 12)
         }
     }
 }

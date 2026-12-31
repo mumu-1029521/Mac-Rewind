@@ -23,6 +23,14 @@ struct DiagnosticsSheet: View {
 
     private var host: String { domain.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var findings: Int { rows.filter { $0.level == .error || $0.level == .warning }.count }
+    private var summary: String {
+        if scanning { return "正在检查网络…" }
+        if findings == 0 { return "已检查的项目未发现异常" }
+        if findings == 1, let row = rows.first(where: { $0.level == .error || $0.level == .warning }) {
+            return row.title + (repair == nil ? " 需要检查" : " 拒绝连接")
+        }
+        return "有 \(findings) 项需要检查"
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -47,15 +55,14 @@ struct DiagnosticsSheet: View {
                 Image(systemName: scanning ? "waveform.path.ecg" : findings == 0 ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                     .font(.title).foregroundStyle(scanning ? Color.accentColor : findings == 0 ? .green : .orange)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(scanning ? "正在检查网络…" : findings == 0 ? "已检查的项目未发现异常" : "有 \(findings) 项需要检查")
-                        .font(.headline)
+                    Text(summary).font(.headline)
                     Text(requestedHost.map { "本机检查及 \($0) 的域名解析与 HTTPS 测试" } ??
                          (checkGateway ? "本机检查及默认网关响应测试，未测试网站。" : "仅检查本机配置和本地服务，未测试外网。"))
                         .foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                 }
                 Spacer()
                 if let repair, !scanning {
-                    Button("预览修复…") { rechecking = repair; check() }.buttonStyle(.borderedProminent)
+                    Button("预览关闭故障代理…") { rechecking = repair; check() }.buttonStyle(.borderedProminent)
                         .help("预览关闭拒绝连接的手动代理，保留原地址和端口。")
                 }
             }.padding(.horizontal, 22).frame(height: 76).background(Color.primary.opacity(0.035))
@@ -94,7 +101,7 @@ struct DiagnosticsSheet: View {
         .frame(width: 660, height: 550)
         .task(id: revision) { await scan() }
         .sheet(item: $preview, onDismiss: { check() }) { item in
-            RestoreSheet(session: session, source: .snapshot(item))
+            RestoreSheet(session: session, source: .repair(item))
         }
     }
 

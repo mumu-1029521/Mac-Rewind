@@ -80,33 +80,7 @@ struct Dashboard: View {
 
     var body: some View {
         let entries = results
-        Group {
-            if session.history.isEmpty {
-                VStack(spacing: 0) {
-                    VStack(spacing: 20) {
-                        WelcomeView(canCapture: session.store != nil && !session.busy, capture: capture)
-                        timerSwitch.fixedSize()
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(Color(nsColor: .textBackgroundColor))
-                    statusBar
-                }
-                .navigationSubtitle(session.demo ? "演示模式" : "")
-                .toolbar {
-                    ToolbarItemGroup(placement: .primaryAction) {
-                        networkTools
-                        alertButton
-                        trafficButton
-                        connectionsButton
-                        ClashGroupsButton(demo: session.demo)
-                        if !session.backups.isEmpty { backupsButton }
-                        historyMenu
-                    }
-                }
-            } else {
-                browser(entries)
-            }
-        }
+        browser(entries)
         .onChange(of: entries.map(\.id), initial: true) { _, keys in
             let visible = selection.intersection(keys)
             selection = visible.isEmpty ? Set(keys.prefix(1)) : visible
@@ -133,6 +107,7 @@ struct Dashboard: View {
         .onChange(of: network.requestedSnapshot, initial: true) { _, id in
             guard let id else { return }
             network.requestedSnapshot = nil
+            network.presented = false
             guard session.history.contains(where: { $0.id == id }) else {
                 session.message = "提醒对应的快照未保存或已过期。"
                 return
@@ -144,10 +119,11 @@ struct Dashboard: View {
         .onChange(of: session.backups.first?.id) { _, _ in
             if session.demo { network.alerts.schedule() }
         }
-        .onChange(of: search) { _, _ in showSnapshot = false }
-        .onChange(of: category) { _, _ in showSnapshot = false }
+        .onChange(of: search) { _, _ in showSnapshot = false; network.presented = false }
+        .onChange(of: category) { _, _ in showSnapshot = false; network.presented = false }
+        .onChange(of: pinnedOnly) { _, _ in network.presented = false }
         .background {
-            if selection.count < 2 {
+            if !network.presented && selection.count < 2 {
                 Button("搜索时间线") {
                     columns = .all
                     searching = true
@@ -175,7 +151,6 @@ struct Dashboard: View {
         }
         .sheet(isPresented: $showBackups) { BackupList(session: session) }
         .onAppear { network.install(openWindow) }
-        .sheet(isPresented: $network.presented) { ConnectionsSheet(network: network) }
         .sheet(item: $network.tool) { tool in
             switch tool {
             case .diagnostics: DiagnosticsSheet(session: session, controller: network.controller)
@@ -193,16 +168,31 @@ struct Dashboard: View {
         let earlier = selected.count > 1 ? selected.last?.snapshot : nil
         return NavigationSplitView(columnVisibility: $columns) {
             VStack(spacing: 0) {
-                filters
-                Timeline(entries: entries, selection: $selection, pin: session.pin)
+                navigation
+                Divider().padding(.horizontal, 16)
+                if session.history.isEmpty {
+                    Text("创建基线后，快照会按时间排列在这里。")
+                        .font(.callout).foregroundStyle(.secondary).padding(18)
+                    Spacer()
+                } else {
+                    filters
+                    Timeline(entries: entries, selection: timelineSelection, pin: session.pin)
+                }
                 sidebarFooter
             }
+            .disabled(network.centerBusy)
             .navigationSplitViewColumnWidth(min: 250, ideal: 280, max: 360)
         } detail: {
             VStack(spacing: 0) {
-                if let earlier, let current {
+                if network.presented {
+                    ConnectionsSheet(network: network)
+                } else if session.history.isEmpty {
+                    WelcomeView(canCapture: session.store != nil && !session.busy, capture: capture)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Color(nsColor: .textBackgroundColor))
+                } else if let earlier, let current {
                     let changes = Diff.compare(earlier.items, current.snapshot.items)
-                    SnapshotDetail(event: Entry(current.snapshot, changes), full: false, session: session, earlierDate: earlier.date)
+                    SnapshotDetail(event: Entry(current.snapshot, changes), full: false, session: session, earlier: earlier)
                         .id([earlier.id, current.id])
                 } else if let current {
                     SnapshotDetail(event: current, full: showSnapshot || current.changes.isEmpty,
@@ -222,21 +212,26 @@ struct Dashboard: View {
             .navigationTitle("Mac Rewind")
             .navigationSubtitle(session.demo ? "演示模式" : "")
             .toolbar {
-                if let current, !current.changes.isEmpty, earlier == nil {
+                if !network.presented, let current, !current.changes.isEmpty, earlier == nil {
                     ToolbarItem(placement: .principal) {
                         Picker("查看方式", selection: $showSnapshot) {
-                            Text("变化对比").tag(false)
+                            Text("本次变化").tag(false)
                             Text("完整快照").tag(true)
                         }.pickerStyle(.segmented).labelsHidden().frame(width: 172)
                     }
                 }
                 ToolbarItemGroup(placement: .primaryAction) {
-                    Button(action: capture) {
-                        Label("检测变化", systemImage: "camera").labelStyle(.titleAndIcon)
-                    }.keyboardShortcut("r").disabled(session.busy || session.store == nil)
-                    ClashGroupsButton(demo: session.demo)
-                    backupsButton
-                    if earlier != nil, let current {
+                    if !network.presented && !session.history.isEmpty {
+                        Button(action: capture) {
+                            Label("检测变化", systemImage: "camera").labelStyle(.titleAndIcon)
+                        }.keyboardShortcut("r").disabled(session.busy || session.store == nil)
+                    }
+                    ClashGroupsButton(demo: session.demo).disabled(network.centerBusy)
+                    if !network.presented { backupsButton }
+                    if network.presented {
+                        Button("返回快照") { network.presented = false }
+                            .disabled(network.centerBusy)
+                    } else if earlier != nil, let current {
                         Button("结束对比") { selection = [anchor ?? current.id] }
                     } else if let current, let first = entries.first, let last = entries.last, first.id != last.id {
                         let target = current.id == last.id ? first : last
@@ -248,6 +243,14 @@ struct Dashboard: View {
             }
         }
         .navigationSplitViewStyle(.balanced)
+    }
+
+    private var timelineSelection: Binding<Set<Entry.ID>> {
+        Binding(get: { network.presented ? [] : selection }, set: { ids in
+            if network.presented && ids.isEmpty { return }
+            network.presented = false
+            selection = ids
+        })
     }
 
     @ViewBuilder private var statusBar: some View {
@@ -270,7 +273,7 @@ struct Dashboard: View {
         VStack(spacing: 12) {
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("搜索变化", text: $search).textFieldStyle(.plain).focused($searching)
+                TextField("搜索快照变化", text: $search).textFieldStyle(.plain).focused($searching)
                     .onExitCommand { search = ""; searching = false }
                 if !search.isEmpty {
                     Button { search = "" } label: { Image(systemName: "xmark.circle.fill") }
@@ -306,7 +309,7 @@ struct Dashboard: View {
         @Bindable var session = network.session
         return Toggle("每 5 分钟采集", isOn: $session.timed)
             .toggleStyle(.switch).controlSize(.small)
-            .disabled(session.store == nil).help("仅在本次运行期间采集")
+            .disabled(session.store == nil).help("仅在本次运行的主窗口打开时采集")
     }
 
     private var backupsButton: some View {
@@ -315,38 +318,45 @@ struct Dashboard: View {
         }.disabled(session.backups.isEmpty).help("恢复备份")
     }
 
-    @ViewBuilder private var networkTools: some View {
-        Button("网络诊断", systemImage: "waveform.path.ecg") { network.tool = .diagnostics }
-            .labelStyle(.titleAndIcon)
-            .keyboardShortcut("d", modifiers: [.command, .shift])
-            .help("一键检查网络配置和本机代理 · ⇧⌘D")
-        Button("网络场景", systemImage: "square.stack.3d.up") { network.tool = .scenes(nil) }
-            .labelStyle(.titleAndIcon)
-            .keyboardShortcut("s", modifiers: [.command, .shift])
-            .help("管理和切换应用分流场景 · ⇧⌘S")
+    private var navigation: some View {
+        VStack(spacing: 2) {
+            navigationButton("快照历史", icon: "clock.arrow.circlepath", key: "1", selected: !network.presented) {
+                network.presented = false
+            }
+            navigationButton("规则中心", icon: "network", key: "n", selected: network.presented) {
+                searching = false
+                network.presented = true
+            }
+            navigationButton("流量历史", icon: "chart.bar", key: "t") { network.tool = .traffic }
+            navigationButton("网络诊断", icon: "waveform.path.ecg", key: "d") { network.tool = .diagnostics }
+            navigationButton("网络场景", icon: "square.stack.3d.up", key: "s") { network.tool = .scenes(nil) }
+            let alerts = network.alerts
+            navigationButton("变更提醒", icon: alerts.unread > 0 ? "bell.badge.fill" : alerts.watching.isEmpty ? "bell" : "bell.fill",
+                             key: "a", count: alerts.unread) { network.tool = .alerts }
+        }.padding(.horizontal, 10).padding(.vertical, 10)
     }
 
-    private var connectionsButton: some View {
-        Button { network.presented = true } label: {
-            Label("规则中心", systemImage: "network").labelStyle(.titleAndIcon)
+    private func navigationButton(_ title: String, icon: String, key: KeyEquivalent, selected: Bool = false,
+                                  count: Int = 0, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                Image(systemName: icon).font(.system(size: 15)).frame(width: 20)
+                    .foregroundStyle(Color.accentColor)
+                Text(title).fontWeight(selected ? .semibold : .regular)
+                Spacer()
+                if count > 0 {
+                    Text("\(count)").font(.caption.bold()).foregroundStyle(.white)
+                        .padding(.horizontal, 6).padding(.vertical, 2).background(Color.accentColor, in: Capsule())
+                }
+                Text((key == "1" ? "⌘" : "⇧⌘") + key.character.uppercased())
+                    .font(.caption).foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+            }.padding(.horizontal, 10).frame(height: 30).contentShape(Rectangle())
+                .background(selected ? Color.primary.opacity(0.08) : .clear, in: RoundedRectangle(cornerRadius: 6))
         }
-        .keyboardShortcut("n", modifiers: [.command, .shift])
-        .help("应用网络规则中心 · 查看连接和调整应用策略")
-    }
-
-    private var alertButton: some View {
-        Button { network.tool = .alerts } label: {
-            NetworkAlertLabel(alerts: network.alerts)
-        }
-        .keyboardShortcut("a", modifiers: [.command, .shift])
-        .help("网络配置变更提醒 · ⇧⌘A")
-    }
-
-    private var trafficButton: some View {
-        Button("流量历史", systemImage: "chart.bar", action: { network.tool = .traffic })
-            .labelStyle(.titleAndIcon)
-            .keyboardShortcut("t", modifiers: [.command, .shift])
-            .help("应用流量排行与收发趋势 · ⇧⌘T")
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .keyboardShortcut(key, modifiers: key == "1" ? [.command] : [.command, .shift])
     }
 
     private var historyMenu: some View {
@@ -364,16 +374,9 @@ struct Dashboard: View {
     private var sidebarFooter: some View {
         VStack(spacing: 0) {
             Divider()
-            HStack(spacing: 12) { networkTools }
-                .frame(maxWidth: .infinity).padding(.top, 12)
-            HStack(spacing: 16) {
-                alertButton
-                trafficButton
-            }.buttonStyle(.borderless).padding(.top, 10)
             HStack(spacing: 8) {
                 timerSwitch
                 Spacer(minLength: 0)
-                connectionsButton.buttonStyle(.borderless).controlSize(.small)
                 historyMenu
             }.padding(.horizontal, 16).frame(height: 46)
         }

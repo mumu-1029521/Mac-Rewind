@@ -186,7 +186,7 @@ struct ApplicationDiagnosisSheet: View {
         if !differences.isEmpty {
             let old = report.olderCount
             let detail = old == 0 ? "请发起新请求，核对域名例外及更高优先级的规则。" :
-                "其中 \(old) 条在上次确认切换前建立，可能仍沿用原路径。可先观察新连接，或预览重新连接。"
+                "其中 \(old) 条在上次确认切换前建立，可能仍沿用原路径。建议先观察新连接，再决定是否断开旧连接。"
             return (warning, .orange, "\(differences.count) 条连接与当前策略不同", detail)
         }
         if report.unknownCount != 0 {
@@ -292,9 +292,13 @@ struct ApplicationDiagnosisSheet: View {
     private func reconnectPreview(_ snapshot: ApplicationDiagnosis) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 6) {
-                Text("仅断开以下 \(snapshot.differences.count) 条策略不同的连接？").font(.headline)
-                Text(network.demo ? "本次仅模拟重连，不影响本机应用。" :
-                     "下载或通话可能中断，无法撤销。确认时会重新核对应用、策略、域名和连接身份，跳过已变化的连接。是否自动重连由目标应用决定。")
+                Label {
+                    Text("仅断开以下 \(snapshot.differences.count) 条策略不同的连接？").font(.headline)
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                }
+                Text(network.demo ? "本次仅模拟断开，不影响本机应用。" :
+                     "断开可能中断下载或通话，且无法撤销。确认时会重新核对应用、策略、域名和连接身份，跳过已变化的连接。")
                     .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }.padding(20)
             policyDetails(snapshot.differences)
@@ -307,8 +311,10 @@ struct ApplicationDiagnosisSheet: View {
                 if preview != nil { preview = nil } else { dismiss() }
             }.keyboardShortcut(.cancelAction).disabled(switching)
             if let preview {
+                Text("是否自动重连由目标应用决定。").font(.callout).foregroundStyle(.secondary)
                 Spacer()
-                Button(network.demo ? "确认模拟重连" : "确认断开", role: .destructive) {
+                let count = preview.differences.count
+                Button(network.demo ? "模拟断开 \(count) 条连接" : "断开 \(count) 条连接", role: .destructive) {
                     switching = true
                     Task { await reconnect(preview) }
                 }.disabled(switching)
@@ -316,8 +322,9 @@ struct ApplicationDiagnosisSheet: View {
                 Text(footnote).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
                 if !differences.isEmpty && running {
-                    Button("重新连接…") { preview = report }
-                        .buttonStyle(.borderedProminent).disabled(disabled)
+                    Button("仅断开策略不同的 \(differences.count) 条连接…") { preview = report }
+                        .fixedSize().disabled(disabled)
+                        .help("先核对要断开的连接。是否自动重连由目标应用决定。")
                 }
             }
         }.padding(.horizontal, 20).frame(minHeight: 54)
@@ -387,11 +394,11 @@ struct ApplicationDiagnosisSheet: View {
         do {
             let result = try await network.controller.reconnectDifferences(snapshot, confirmed: true)
             outcome = (network.demo ? "已模拟断开" : "已断开") +
-                " \(result.closed) 条，跳过 \(result.skipped) 条，仍在连接 \(result.remaining) 条。已重新诊断。"
+                " \(result.closed) 条，跳过 \(result.skipped) 条，仍未断开 \(result.remaining) 条。已重新诊断。"
         } catch ClashError.conflict {
             outcome = "连接或策略已变化，已停止操作。请核对最新结果后再试。"
         } catch {
-            outcome = "无法确认重连结果，请检查 Clash 连接。"
+            outcome = "无法确认断开结果，请检查 Clash 连接。"
         }
         preview = nil
         tab = .policy

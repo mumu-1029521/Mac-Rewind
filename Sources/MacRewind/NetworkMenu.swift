@@ -23,6 +23,10 @@ final class NetworkMenu: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     var tool: Tool?
     var pinned = Set<ClashTarget>()
     var presented = false
+    var centerBusy = false
+    var canOpenTool: Bool {
+        !centerBusy && tool == nil && !NSApp.windows.contains { $0.attachedSheet != nil }
+    }
     var focus: ClashTarget?
     var revision = 0
 
@@ -49,8 +53,11 @@ final class NetworkMenu: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     func applicationWillFinishLaunching(_ notification: Notification) {
         alerts.notifications.install { [weak self] id in
             guard let self else { return }
-            if self.alerts.recent.contains(where: { $0.id == id }), !self.presented,
-               self.tool == nil || self.tool == .alerts {
+            guard self.canOpenTool || self.tool == .alerts else {
+                self.openMainWindow()
+                return
+            }
+            if self.alerts.recent.contains(where: { $0.id == id }) {
                 self.requestedAlert = id
                 self.openTool(.alerts)
             } else {
@@ -59,10 +66,14 @@ final class NetworkMenu: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
-    func showSnapshot(_ id: UUID) {
+    func openMainWindow() {
         popover.performClose(nil)
         openWindow?(id: "main")
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func showSnapshot(_ id: UUID) {
+        openMainWindow()
         requestedSnapshot = id
     }
 
@@ -111,9 +122,7 @@ final class NetworkMenu: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func openCenter(_ target: ClashTarget? = nil, temporaryFocus: Bool = false) {
-        popover.performClose(nil)
-        openWindow?(id: "main")
-        NSApp.activate(ignoringOtherApps: true)
+        openMainWindow()
         focus = target
         self.temporaryFocus = temporaryFocus
         revision += 1
@@ -121,9 +130,7 @@ final class NetworkMenu: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func openTool(_ tool: Tool) {
-        popover.performClose(nil)
-        openWindow?(id: "main")
-        NSApp.activate(ignoringOtherApps: true)
+        openMainWindow()
         self.tool = tool
     }
 

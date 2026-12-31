@@ -9,7 +9,6 @@ struct ConnectionsSheet: View {
     var compact = false
     private var demo: Bool { network.demo }
     private var clash: ClashController { network.controller }
-    @Environment(\.dismiss) private var dismiss
     @State private var report: ConnectionReport?
     @State private var selection: Int32?
     @State private var includeProcesses = false
@@ -47,6 +46,7 @@ struct ConnectionsSheet: View {
         let id = UUID()
         let selection: ClashSelection
         let group: String
+        var restoresOriginal: Bool { selection.temporary?.original == group }
     }
 
     private enum Confirmation: Identifiable {
@@ -192,7 +192,9 @@ struct ConnectionsSheet: View {
         .task(id: refreshNeeded) {
             while refreshNeeded && !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(2)) } catch { return }
-                if !reading && !switching && routing == nil && diagnosing == nil && historyFocus == nil && pending == nil { refreshID += 1 }
+                if !reading && !switching && routing == nil && diagnosing == nil && historyFocus == nil && pending == nil && !network.manageTemporary {
+                    refreshID += 1
+                }
             }
         }
     }
@@ -200,8 +202,7 @@ struct ConnectionsSheet: View {
     private func center(_ visible: [Result]) -> some View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
-                Text("应用网络规则中心").font(.title2.weight(.semibold))
-                if demo { Text("演示模式").foregroundStyle(.secondary) }
+                Text("规则中心").font(.title2.weight(.semibold))
                 Spacer()
                 if routes != nil && routes?.traffic == nil {
                     Label("Clash 连接不可用", systemImage: "exclamationmark.circle").foregroundStyle(.secondary)
@@ -221,15 +222,25 @@ struct ConnectionsSheet: View {
                 }.keyboardShortcut("r").disabled(reading || switching)
             }.padding(.horizontal, 20).frame(height: 58)
             Divider()
-            HStack(spacing: 14) {
-                TextField("搜索应用、分组、节点或地址", text: $search)
-                    .textFieldStyle(.roundedBorder).focused($searching)
-                    .onExitCommand { search = ""; searching = false }.frame(width: 245)
+            HStack(spacing: 12) {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                    TextField("搜索应用、分组、节点或地址", text: $search)
+                        .textFieldStyle(.plain).focused($searching)
+                        .onExitCommand { search = ""; searching = false }
+                    if !search.isEmpty {
+                        Button { search = "" } label: { Image(systemName: "xmark.circle.fill") }
+                            .buttonStyle(.plain).foregroundStyle(.secondary).help("清除搜索")
+                    }
+                }.padding(.horizontal, 8).frame(minWidth: 126, maxWidth: 300, minHeight: 26)
+                    .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 6))
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(searching ? Color.accentColor : .clear, lineWidth: 2))
                 Picker("连接类型", selection: $scope) {
                     ForEach(Scope.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                }.pickerStyle(.segmented).labelsHidden().frame(width: 365)
-                Spacer()
-                Toggle("显示其他进程", isOn: $includeProcesses).toggleStyle(.checkbox)
+                }.pickerStyle(.segmented).labelsHidden().fixedSize()
+                Spacer(minLength: 0)
+                Toggle("其他进程", isOn: $includeProcesses).toggleStyle(.checkbox).fixedSize()
+                    .help("同时显示非应用进程")
             }.padding(.horizontal, 20).frame(height: 48)
             if failed {
                 ContentUnavailableView("无法读取应用连接", systemImage: "exclamationmark.triangle",
@@ -282,11 +293,12 @@ struct ConnectionsSheet: View {
                 } label: {
                     Label("域名分流", systemImage: "globe")
                 }.fixedSize().disabled(switching)
-                Button("完成") { dismiss() }.keyboardShortcut(.cancelAction).disabled(switching)
             }.padding(.horizontal, 20).frame(height: 52)
         }
-        .frame(width: 980, height: 600)
-        .interactiveDismissDisabled(switching)
+        .frame(minWidth: 600, maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(nsColor: .textBackgroundColor))
+        .onChange(of: switching) { _, value in network.centerBusy = value }
+        .onDisappear { network.centerBusy = false }
         .sheet(item: $historyFocus) { subject in
             TrafficHistorySheet(recorder: network.recorder, focus: subject)
         }
@@ -309,11 +321,14 @@ struct ConnectionsSheet: View {
         .alert(item: $pending) { action in
             switch action {
             case .reconnect(let plan):
-                let detail = demo ? "只模拟断开，不影响本机连接。" :
-                            "包括被当前筛选条件隐藏的连接。下载或通话可能中断，是否重新连接由应用决定。"
-                return Alert(title: Text("断开「\(plan.target.name)」的 \(plan.count) 条连接？"),
+                let count = visible.filter { targets[$0.id] == plan.target }.reduce(0) { $0 + $1.rows.count }
+                let scope = "列表中该应用共显示 \(count) 条本机连接。将断开该应用所有可核实的 Clash 连接，不受搜索或筛选限制。"
+                let detail = scope + "\n\n" + (demo ? "仅模拟断开，不影响本机连接。" :
+                            "下载或通话可能中断，无法撤销。是否自动重连由目标应用决定。")
+                let label = (demo ? "模拟断开" : "断开") + " \(plan.count) 条连接"
+                return Alert(title: Text("断开「\(plan.target.name)」的 \(plan.count) 条 Clash 连接？"),
                              message: Text(detail),
-                             primaryButton: .destructive(Text(demo ? "确认模拟" : "断开连接")) {
+                             primaryButton: .destructive(Text(label)) {
                                  Task { await reconnect(plan) }
                              }, secondaryButton: .cancel(Text("取消")))
             case .policy(let change):
@@ -321,8 +336,9 @@ struct ConnectionsSheet: View {
                 let detail = policy(state.current) + " → " + policy(change.group)
                 let effect = state.temporary != nil ? "将结束临时分流并持续使用所选策略，已有连接保持原路径。" :
                     (demo ? "仅模拟此应用的新连接。" : "仅更改此应用的独立策略。已有连接保持原路径，其他应用和共享组不变。")
-                return Alert(title: Text("仅切换「\(state.target.name)」？"), message: Text(detail + "\n" + effect),
-                             primaryButton: .default(Text(demo ? "确认模拟" : "确认切换")) {
+                let title = change.restoresOriginal ? "提前恢复「\(state.target.name)」的原策略？" : "仅切换「\(state.target.name)」？"
+                return Alert(title: Text(title), message: Text(detail + "\n" + effect),
+                             primaryButton: .default(Text(demo ? "确认模拟" : change.restoresOriginal ? "确认恢复" : "确认切换")) {
                                  Task { await apply(change) }
                              }, secondaryButton: .cancel(Text("取消")))
             }
@@ -362,6 +378,7 @@ struct ConnectionsSheet: View {
     }
 
     private func quickPanel(_ visible: [Result]) -> some View {
+        let canOpenTool = network.canOpenTool
         let apps = visible.filter { targets[$0.id] != nil }.sorted {
             let lhs = targets[$0.id].map(network.pinned.contains) == true
             let rhs = targets[$1.id].map(network.pinned.contains) == true
@@ -375,15 +392,23 @@ struct ConnectionsSheet: View {
                 Spacer()
                 if reading || switching { ProgressView().controlSize(.small) }
                 Button("流量历史", systemImage: "chart.bar") { network.openTool(.traffic) }
-                    .disabled(switching || pending != nil || network.presented || network.tool != nil)
+                    .disabled(switching || pending != nil || !canOpenTool)
                 Button { refreshID += 1 } label: { Image(systemName: "arrow.clockwise") }
                     .help("刷新").disabled(reading || switching)
             }
             if let report {
-                Text(interfaces.sorted().joined(separator: " · ") + "   " +
-                     (routes?.traffic == nil ? "Clash 不可用" : "Clash 已连接"))
-                    .foregroundStyle(.secondary).lineLimit(1)
-                Text(proxySummary(report.proxies)).lineLimit(1).font(.callout).help(proxySummary(report.proxies))
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack {
+                        let connected = routes?.traffic != nil
+                        Image(systemName: connected ? "checkmark.circle.fill" : "exclamationmark.triangle")
+                            .foregroundStyle(connected ? Color.green : .secondary)
+                        Text(connected ? "Clash 已连接" : "Clash 连接不可用").fontWeight(.medium)
+                        Spacer()
+                        Text(interfaces.sorted().joined(separator: " · ")).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    Text(proxySummary(report.proxies)).lineLimit(1).font(.callout)
+                        .foregroundStyle(.secondary).help(proxySummary(report.proxies))
+                }
             }
             Divider()
             HStack {
@@ -405,14 +430,15 @@ struct ConnectionsSheet: View {
                 Button { network.openTool(.alerts) } label: {
                     NetworkAlertLabel(alerts: network.alerts)
                 }
-            }.disabled(switching || pending != nil || network.presented || network.tool != nil)
+            }.disabled(switching || pending != nil || !canOpenTool)
             if case let .policy(change) = pending {
-                Text("仅切换「\(change.selection.target.name)」？").font(.headline)
+                Text(change.restoresOriginal ? "提前恢复「\(change.selection.target.name)」的原策略？" :
+                     "仅切换「\(change.selection.target.name)」？").font(.headline)
                 Text(policy(change.selection.current) + " → " + policy(change.group))
-                RouteDurationPicker(target: change.selection.target, demo: demo, routing: network.temporary, duration: $duration)
-                if duration != nil && change.selection.temporary?.original == change.group {
-                    Text("这是原策略，请选择「持续生效」来提前恢复。").foregroundStyle(.secondary)
-                } else if duration != nil {
+                if !change.restoresOriginal {
+                    RouteDurationPicker(target: change.selection.target, demo: demo, routing: network.temporary, duration: $duration)
+                }
+                if duration != nil {
                     Text("结束或退出 Mac Rewind 时尝试恢复「\(policy(change.selection.temporary?.original ?? change.selection.current))」。")
                         .foregroundStyle(.secondary)
                 } else {
@@ -422,15 +448,19 @@ struct ConnectionsSheet: View {
                 HStack {
                     Button("取消") { pending = nil }
                     Spacer()
-                    Button(demo ? "确认模拟" : "确认切换") {
+                    Button(demo ? "确认模拟" : change.restoresOriginal ? "确认恢复" : "确认切换") {
                         pending = nil
                         let selected = duration
                         Task { await apply(change, duration: selected) }
                     }.buttonStyle(.borderedProminent)
-                        .disabled(duration != nil && change.selection.temporary?.original == change.group)
                 }
                 Spacer()
             } else {
+                HStack {
+                    Text("应用与实际节点")
+                    Spacer()
+                    Text("新连接策略").frame(width: 160, alignment: .leading)
+                }.font(.caption).foregroundStyle(.secondary)
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 12) {
                         ForEach(apps) { item in
@@ -442,8 +472,8 @@ struct ConnectionsSheet: View {
                                     }.buttonStyle(.plain).help("置顶或取消置顶")
                                     VStack(alignment: .leading, spacing: 3) {
                                         Text(item.app.name).fontWeight(.medium).lineLimit(1)
-                                        Text(item.paths.count > 1 ? "\(item.paths.count) 条路径" :
-                                             item.paths.first?.nodeLabel ?? (item.rows.isEmpty ? "暂无连接" : "未确认"))
+                                        Text(item.paths.isEmpty ? (item.rows.isEmpty ? "暂无连接" : "未确认") :
+                                             Set(item.paths.map(\.nodeLabel)).sorted().joined(separator: "、"))
                                             .foregroundStyle(.secondary).font(.caption).lineLimit(1)
                                     }.help(item.paths.map(\.description).joined(separator: "\n"))
                                     Spacer(minLength: 0)
@@ -452,7 +482,7 @@ struct ConnectionsSheet: View {
                                     } else {
                                         Button("设置分流…") { network.openCenter(app) }.controlSize(.small)
                                     }
-                                }.frame(minHeight: 32)
+                                }.frame(minHeight: 32).disabled(!canOpenTool)
                             }
                         }
                     }
@@ -463,18 +493,24 @@ struct ConnectionsSheet: View {
                 if !notice.isEmpty { Text(notice).font(.callout).foregroundStyle(.secondary).lineLimit(2) }
             }
             Divider()
-            HStack {
-                Button("打开规则中心") { network.openCenter() }
+            HStack(spacing: 10) {
+                Button("打开主窗口") { network.openMainWindow() }
+                Button("规则中心") { network.openCenter() }
+                    .disabled(!canOpenTool)
                 if !network.temporary.routes.isEmpty {
                     Button {
                         network.manageTemporary = true
                         network.openCenter()
-                    } label: { temporaryLabel }.disabled(network.presented || network.tool != nil)
+                    } label: { temporaryLabel }.disabled(!canOpenTool)
                 }
                 Spacer()
-                Button("退出 Mac Rewind") { NSApp.terminate(nil) }
-            }.disabled(switching)
-        }.padding(16).frame(width: 400, height: 432)
+                Menu {
+                    Button("退出 Mac Rewind") { NSApp.terminate(nil) }
+                } label: {
+                    Image(systemName: "ellipsis.circle").font(.system(size: 16))
+                }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("更多操作")
+            }.disabled(switching || pending != nil)
+        }.padding(16).frame(width: 400, height: 466)
     }
 
     private func sortButton(_ title: String, by column: Order) -> some View {
@@ -491,28 +527,26 @@ struct ConnectionsSheet: View {
     }
 
     private func ruleTable(_ visible: [Result]) -> some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 14) {
-                sortButton("应用", by: .app).frame(width: 216, alignment: .leading)
-                HStack(spacing: 12) {
-                    Text("Clash 分组").frame(maxWidth: .infinity, alignment: .leading)
-                    Text("实际节点").frame(maxWidth: .infinity, alignment: .leading)
-                }
-                sortButton("连接", by: .count).frame(width: 60, alignment: .trailing)
-                sortButton("收发速率", by: .speed).frame(width: 112, alignment: .trailing)
-                Text("新连接策略").frame(width: 160, alignment: .leading)
-            }
-            .font(.callout).foregroundStyle(.secondary)
-            .padding(.horizontal, 20).frame(height: 34)
-            .background(Color.primary.opacity(0.035))
-            Divider()
-            ScrollView {
-                LazyVStack(spacing: 0) {
+        ScrollView {
+            LazyVStack(spacing: 0, pinnedViews: [.sectionHeaders]) {
+                Section {
                     ForEach(visible) { item in
                         ruleRow(item)
                         if selection == item.id { details(item) }
                         Divider().padding(.horizontal, 20).opacity(0.65)
                     }
+                } header: {
+                    HStack(spacing: 10) {
+                        sortButton("应用", by: .app).frame(width: 180, alignment: .leading)
+                        Text("实际节点").frame(maxWidth: .infinity, alignment: .leading)
+                        sortButton("连接", by: .count).frame(width: 44, alignment: .trailing)
+                        sortButton("收发速率", by: .speed).frame(width: 90, alignment: .trailing)
+                        Text("新连接策略").frame(width: 136, alignment: .leading)
+                    }
+                    .font(.callout).foregroundStyle(.secondary)
+                    .padding(.horizontal, 20).frame(height: 34)
+                    .background(Color(nsColor: .controlBackgroundColor))
+                    .overlay(alignment: .bottom) { Divider() }
                 }
             }
         }
@@ -521,12 +555,12 @@ struct ConnectionsSheet: View {
     private func ruleRow(_ item: Result) -> some View {
         let open = selection == item.id
         let app = item.app
-        return HStack(spacing: 14) {
+        return HStack(spacing: 10) {
             Button {
                 selection = open ? nil : item.id
             } label: {
-                HStack(spacing: 14) {
-                    HStack(spacing: 9) {
+                HStack(spacing: 10) {
+                    HStack(spacing: 7) {
                         Image(systemName: open ? "chevron.down" : "chevron.right")
                             .font(.caption.weight(.semibold)).foregroundStyle(.secondary).frame(width: 12)
                         if !demo, let icon = NSRunningApplication(processIdentifier: item.id)?.icon {
@@ -539,17 +573,17 @@ struct ConnectionsSheet: View {
                         if let target = targets[item.id], network.pinned.contains(target) {
                             Image(systemName: "star.fill").foregroundStyle(.orange).font(.caption2)
                         }
-                    }.frame(width: 216, alignment: .leading)
+                    }.frame(width: 180, alignment: .leading)
                     pathCells(item)
-                    Text(String(item.rows.count)).monospacedDigit().frame(width: 60, alignment: .trailing)
+                    Text(String(item.rows.count)).monospacedDigit().frame(width: 44, alignment: .trailing)
                     speedCell(traffic[item.id])
                 }.frame(minHeight: 50).contentShape(Rectangle())
             }.buttonStyle(.plain)
                 .help((["\(app.name) · PID \(item.id)"] + item.paths.map(\.description)).joined(separator: "\n"))
             if let app = targets[item.id] {
-                routeControl(app)
+                routeControl(app, application: item.app)
             } else {
-                Text("只读").foregroundStyle(.secondary).frame(width: 160, alignment: .leading)
+                Text("只读").foregroundStyle(.secondary).frame(width: 136, alignment: .leading)
             }
         }.padding(.horizontal, 20).padding(.vertical, 3)
             .background(open ? Color.accentColor.opacity(0.075) : Color.clear)
@@ -582,14 +616,12 @@ struct ConnectionsSheet: View {
                 Text(item.rows.isEmpty ? "暂无连接" : (routes?.traffic == nil ? "Clash 不可用" : "未确认"))
                     .foregroundStyle(.secondary)
             } else {
-                ForEach(Array(item.paths.prefix(2)), id: \.self) { path in
-                    HStack(spacing: 12) {
-                        Text(path.groups.first ?? "—").frame(maxWidth: .infinity, alignment: .leading)
-                        Text(path.nodeLabel).frame(maxWidth: .infinity, alignment: .leading)
-                    }.lineLimit(1)
+                let nodes = Set(item.paths.map(\.nodeLabel)).sorted()
+                ForEach(Array(nodes.prefix(2)), id: \.self) { node in
+                    Text(node).lineLimit(1).truncationMode(.middle)
                 }
-                if item.paths.count > 2 {
-                    Text("另有 \(item.paths.count - 2) 条路径").font(.caption).foregroundStyle(.secondary)
+                if nodes.count > 2 {
+                    Text("另有 \(nodes.count - 2) 个节点").font(.caption).foregroundStyle(.secondary)
                 }
             }
         }.frame(maxWidth: .infinity, alignment: .leading)
@@ -602,7 +634,11 @@ struct ConnectionsSheet: View {
                     Text("PID \(String(item.id))")
                     Text("本次累计接收 \(bytes(stats.received))")
                     Text("发送 \(bytes(stats.sent))")
-                    Spacer()
+                    if item.rows.count < item.app.connections.count {
+                        Text("显示 \(item.rows.count) / \(item.app.connections.count) 条本机连接")
+                    }
+                }.font(.callout).monospacedDigit().foregroundStyle(.secondary).padding(.top, 10)
+                HStack(spacing: 10) {
                     if item.app.isApplication {
                         diagnosisButton(item.app).controlSize(.small)
                     }
@@ -615,15 +651,24 @@ struct ConnectionsSheet: View {
                         }.controlSize(.small)
                         Button("域名分流…") { routing = RouteEditor(target: app, group: nil, domains: true) }
                             .disabled(switching).controlSize(.small)
-                        Button("重新连接…") { Task { await previewReconnect(app) } }
+                        Spacer(minLength: 0)
+                        Button("断开此应用的 Clash 连接…") { Task { await previewReconnect(app) } }
                             .disabled(switching || reading).controlSize(.small)
+                            .help("预览该应用可核实的全部 Clash 连接，不受搜索或筛选限制")
                     }
-                }.font(.callout).monospacedDigit().foregroundStyle(.secondary).padding(.vertical, 10)
+                }.padding(.vertical, 10)
             }
             if item.rows.isEmpty && item.appOnly.isEmpty {
                 Text("暂未观察到连接。使用该应用后刷新即可查看。").foregroundStyle(.secondary)
                     .padding(.vertical, 14)
             } else {
+                HStack(spacing: 10) {
+                    Text("接口 / 协议").frame(width: 108, alignment: .leading)
+                    Text("对端地址").frame(width: 200, alignment: .leading)
+                    Text("Clash 分组").frame(maxWidth: .infinity, alignment: .leading)
+                    Text("实际节点").frame(maxWidth: .infinity, alignment: .leading)
+                }.padding(.leading, 24).font(.caption).foregroundStyle(.secondary).padding(.vertical, 6)
+                Divider()
                 ForEach(item.rows) { connection in
                     ConnectionLine(connection: connection, route: matches[connection.socket])
                     Divider().opacity(0.5)
@@ -645,7 +690,7 @@ struct ConnectionsSheet: View {
             } else {
                 Text("—").foregroundStyle(.secondary)
             }
-        }.font(.callout).monospacedDigit().frame(width: 112, alignment: .trailing)
+        }.font(.callout).monospacedDigit().frame(width: 90, alignment: .trailing)
     }
 
     private func bytes(_ amount: Double) -> String {
@@ -666,7 +711,7 @@ struct ConnectionsSheet: View {
         }
     }
 
-    private func routeControl(_ app: ClashTarget) -> some View {
+    private func routeControl(_ app: ClashTarget, application: ApplicationConnections? = nil) -> some View {
         let state = routes?.selections[app]
         let choices = (routes?.groups ?? []).filter {
             $0.name != "GLOBAL" && (state?.options.contains($0.name) ?? true)
@@ -674,12 +719,32 @@ struct ConnectionsSheet: View {
         return VStack(alignment: .leading, spacing: 3) {
             routeMenu(app, state: state, choices: choices)
             if let route = network.temporary.routes[app] {
-                TemporaryCountdown(route: route).font(.caption)
+                HStack(spacing: 6) {
+                    TemporaryCountdown(route: route)
+                    if let state, state.temporary == route, state.options.contains(route.original), route.failure == nil {
+                        Button("提前恢复…") {
+                            duration = nil
+                            pending = .policy(RouteChange(selection: state, group: route.original))
+                        }.buttonStyle(.link).disabled(reading || switching)
+                            .help("结束临时分流，恢复「\(policy(route.original))」")
+                    }
+                }.font(.caption)
             }
             if let check = routes?.verification[app] {
-                verificationLabel(check)
+                if let application, check == .mixed || check == .mismatched {
+                    Button {
+                        diagnosing = DiagnosisSubject(id: application.id, name: application.name, target: app)
+                    } label: {
+                        HStack(spacing: 3) {
+                            verificationLabel(check)
+                            Image(systemName: "chevron.right").font(.caption2)
+                        }
+                    }.buttonStyle(.plain).disabled(switching).help("诊断此应用的全部连接")
+                } else {
+                    verificationLabel(check)
+                }
             }
-        }.frame(width: 160, alignment: .leading)
+        }.frame(width: compact ? 160 : 136, alignment: .leading)
     }
 
     private func verificationLabel(_ check: RouteVerification) -> some View {
@@ -730,14 +795,14 @@ struct ConnectionsSheet: View {
                 Button("在规则中心查看…") { network.openCenter(app) }
             } else {
                 Button("域名分流…") { routing = RouteEditor(target: app, group: nil, domains: true) }
-                Button("重新连接…") { Task { await previewReconnect(app) } }
+                Button("断开此应用的 Clash 连接…") { Task { await previewReconnect(app) } }
                 Button(state == nil ? "设置独立分流…" : "更多节点与设置…") {
                     routing = RouteEditor(target: app, group: nil)
                 }
             }
         } label: {
             Text(state.map { policy($0.current) } ?? "选择分组…").lineLimit(1)
-        }.frame(width: 160).disabled(switching || reading)
+        }.frame(width: compact ? 160 : 136).disabled(switching || reading)
             .help("设置应用默认策略或域名分流。域名规则优先，已有连接保留原路径。")
     }
 

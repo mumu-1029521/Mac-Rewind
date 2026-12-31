@@ -5,11 +5,15 @@ import ClashControl
 @MainActor @Observable
 final class NetworkMenu: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     enum Tool: Hashable, Identifiable {
-        case diagnostics, scenes(UUID?)
+        case diagnostics, scenes(UUID?), alerts
         var id: Self { self }
     }
 
     let demo = CommandLine.arguments.contains("--demo")
+    let session: Session
+    let alerts: NetworkAlerts
+    var requestedSnapshot: UUID?
+    var requestedAlert: UUID?
     let controller: ClashController
     let library: SceneLibrary
     var tool: Tool?
@@ -23,12 +27,34 @@ final class NetworkMenu: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     @ObservationIgnored private let popover = NSPopover()
 
     override init() {
+        session = Session(demo: demo)
+        alerts = NetworkAlerts(session: session)
         controller = ClashController(demo: demo)
         library = SceneLibrary(demo: demo)
         super.init()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        alerts.notifications.install { [weak self] id in
+            guard let self else { return }
+            if self.alerts.recent.contains(where: { $0.id == id }), !self.presented,
+               self.tool == nil || self.tool == .alerts {
+                self.requestedAlert = id
+                self.openTool(.alerts)
+            } else {
+                self.showSnapshot(id)
+            }
+        }
+    }
+
+    func showSnapshot(_ id: UUID) {
+        popover.performClose(nil)
+        openWindow?(id: "main")
+        NSApp.activate(ignoringOtherApps: true)
+        requestedSnapshot = id
+    }
 
     func install(_ openWindow: OpenWindowAction) {
         self.openWindow = openWindow
@@ -39,6 +65,21 @@ final class NetworkMenu: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         status.button?.target = self
         status.button?.action = #selector(toggle)
         item = status
+        alerts.badgeChanged = { [weak self] count in
+            guard let self else { return }
+            let title = self.demo ? "Mac Rewind · 演示模式" : "Mac Rewind"
+            let label = count == 0 ? title : "\(title) · \(count) 条未读网络提醒"
+            status.button?.image = NSImage(systemSymbolName: count == 0 ? "clock.arrow.circlepath" : "bell.badge.fill",
+                                           accessibilityDescription: label)
+            status.button?.toolTip = label
+        }
+        alerts.start()
+        Task { [weak self] in
+            while self != nil {
+                do { try await Task.sleep(for: .seconds(3600)) } catch { return }
+                self?.session.refresh()
+            }
+        }
         popover.behavior = .transient
         popover.delegate = self
     }

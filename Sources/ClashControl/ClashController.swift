@@ -91,6 +91,7 @@ package actor ClashController {
     private let transport: (any ClashTransport)?
     private var previous = [ClashTarget: (from: String, to: String)]()
     private var simulated = [ClashTarget: String]()
+    private var demoDomains = [ClashTarget: [DomainRule]]()
     private var groupUndo = [String: (from: String, to: String)]()
     private var demoGroups = [String: String]()
     private var checks = [ClashTarget: RouteCheck]()
@@ -201,7 +202,7 @@ package actor ClashController {
         guard let transport else {
             var selections = [ClashTarget: ClashSelection]()
             for target in targets { selections[target] = try? read(target) }
-            return verify(ApplicationRoutes(traffic: .sample(selections), groups: (try? groups()) ?? [], selections: selections))
+            return verify(ApplicationRoutes(traffic: .sample(selections, domains: demoDomains), groups: (try? groups()) ?? [], selections: selections))
         }
         let traffic: ClashTraffic? = try? get("/connections", using: transport)
         guard let data = try? groupData() else {
@@ -241,7 +242,7 @@ package actor ClashController {
         if let transport {
             traffic = try get("/connections", using: transport)
         } else {
-            traffic = try .sample([target: read(target)].compactMapValues { $0 })
+            traffic = try .sample([target: read(target)].compactMapValues { $0 }, domains: demoDomains)
         }
         return ReconnectPlan(target: target, connections: traffic.connections(for: target))
     }
@@ -325,5 +326,108 @@ package actor ClashController {
         guard let verified = try? read(target), verified.current == choice else { throw ClashError.unverified }
         checks[target] = RouteCheck(choice: choice)
         return verified
+    }
+}
+
+package struct DomainStatus: Sendable {
+    package let selection: ClashSelection?
+    package let options: [String]
+    package let active: Set<UUID>
+    package let runningGroups: Set<String>
+    package let stale: Bool
+}
+
+package struct DomainPlan: Sendable {
+    package let target: ClashTarget
+    package let before: [DomainRule]
+    package let after: [DomainRule]
+    fileprivate let script: ClashSetup?
+    package var registeringApp: Bool { script?.registeringApp == true }
+}
+
+extension ClashController {
+    package func domainRules(_ target: ClashTarget) throws -> [DomainRule] {
+        if transport == nil { return demoDomains[target] ?? [] }
+        return try ClashSetup.domainRules(for: target)
+    }
+
+    package func domainActivity(_ target: ClashTarget) throws -> [DomainActivity] {
+        if let transport {
+            let data = try transport.request(method: "GET", path: "/connections", body: nil)
+            return try DomainActivity.read(data, for: target)
+        }
+        guard let selection = try read(target) else { throw ClashError.missing }
+        return DomainActivity.sample(for: selection, rules: demoDomains[target] ?? [])
+    }
+
+    package func domainStatus(_ target: ClashTarget, rules: [DomainRule]) throws -> DomainStatus {
+        guard let transport else {
+            let state = try read(target)
+            let current = demoDomains[target] ?? []
+            let enabled = current.filter(\.enabled)
+            return DomainStatus(selection: state, options: state?.options.filter { $0 != "PASS" } ?? [],
+                                active: Set(enabled.map(\.id)), runningGroups: Set(enabled.map(\.group)), stale: current != rules)
+        }
+        let config = try activeRules(transport)
+        let groups = try groupData()
+        let state = try read(target, rules: config, groups: groups)
+        let options = groups.proxies.keys.filter {
+            !$0.hasPrefix("MacRewind-") && !["GLOBAL", "PASS", "PASS-RULE", "COMPATIBLE", "REJECT", "REJECT-DROP", "DIRECT"].contains($0)
+        }.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        let fallback = config.rules.firstIndex { $0.proxy == target.group }
+        let suffix = " && (ProcessPathRegex," + DomainRule.processPattern(for: target) + "))"
+        let installed = config.rules.enumerated().filter { _, row in
+            row.type == "AND" && row.payload.hasSuffix(suffix) && row.extra?.disabled != true &&
+                DomainRule.isDomainGroup(row.proxy)
+        }
+        // Match the live app, predicate, ordering and actual selection. A saved script may not be active yet.
+        let desired = DomainRule.ordered(rules).filter(\.enabled)
+        var active = Set<UUID>()
+        if let fallback {
+            for rule in desired {
+                guard let group = groups.proxies[rule.group], group.type == "Selector",
+                      group.all == [rule.choice], group.now == rule.choice,
+                      installed.contains(where: { index, row in
+                          index < fallback && row.proxy == rule.group && row.payload == rule.activePayload(for: target)
+                      }) else { continue }
+                active.insert(rule.id)
+            }
+        }
+        let running = installed.map { $0.element.proxy }
+        let stale = running != desired.map(\.group) || active.count != desired.count || (state == nil && !rules.isEmpty)
+        return DomainStatus(selection: state, options: ["DIRECT"] + options, active: active,
+                            runningGroups: Set(running), stale: stale)
+    }
+
+    package func prepareDomains(_ target: ClashTarget, expected: [DomainRule], rules: [DomainRule]) throws -> DomainPlan {
+        try DomainRule.validate(rules)
+        let ordered = DomainRule.ordered(rules)
+        guard expected != ordered else { throw ClashError.pending }
+        if transport == nil {
+            guard try domainRules(target) == expected else { throw ClashError.conflict }
+        }
+        let script = try transport == nil ? nil : ClashSetup.prepareDomains(target, expected: expected, rules: ordered)
+        return DomainPlan(target: target, before: expected, after: ordered, script: script)
+    }
+
+    package func applyDomains(_ plan: DomainPlan, undo: Bool = false, confirmed: Bool) throws {
+        guard confirmed else { throw ClashError.cancelled }
+        let expected = undo ? plan.after : plan.before
+        let next = undo ? plan.before : plan.after
+        if transport == nil {
+            guard plan.script == nil, try domainRules(plan.target) == expected else { throw ClashError.conflict }
+        } else if plan.script == nil { throw ClashError.conflict }
+        if !undo {
+            let changes = next.filter { $0.enabled && !expected.contains($0) }
+            if !changes.isEmpty {
+                let status = try domainStatus(plan.target, rules: expected)
+                guard changes.allSatisfy({ status.options.contains($0.choice) }) else { throw ClashError.missing }
+            }
+        }
+        if let script = plan.script {
+            if undo { try script.undo(confirmed: true) } else { try script.install(confirmed: true) }
+        } else {
+            demoDomains[plan.target] = next
+        }
     }
 }

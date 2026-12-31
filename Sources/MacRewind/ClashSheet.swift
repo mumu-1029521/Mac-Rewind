@@ -152,6 +152,10 @@ struct ClashSheet: View {
         VStack(alignment: .leading, spacing: 10) {
             Text(plan.adding ? "将添加 \(plan.targets.count) 个独立策略组" : "将移除此应用的策略组和进程规则")
                 .font(.headline)
+            if plan.removedDomainCount > 0 {
+                Label("同时移除此应用的 \(plan.removedDomainCount) 条域名规则。", systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.orange)
+            }
             ScrollView {
                 VStack(alignment: .leading, spacing: 8) {
                     ForEach(plan.targets) { app in

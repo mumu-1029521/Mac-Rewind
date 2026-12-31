@@ -51,7 +51,7 @@ extension Change {
 struct Dashboard: View {
     @Bindable var network: NetworkMenu
     @Environment(\.openWindow) private var openWindow
-    @State private var session = Session()
+    private var session: Session { network.session }
     @State private var selection = Set<Entry.ID>()
     @State private var anchor: Entry.ID?
     @State private var category: RewindCore.Category?
@@ -95,6 +95,7 @@ struct Dashboard: View {
                 .toolbar {
                     ToolbarItemGroup(placement: .primaryAction) {
                         networkTools
+                        alertButton
                         connectionsButton
                         ClashGroupsButton(demo: session.demo)
                     }
@@ -132,6 +133,20 @@ struct Dashboard: View {
                 selection = [latest]
             }
         }
+        .onChange(of: network.requestedSnapshot, initial: true) { _, id in
+            guard let id else { return }
+            network.requestedSnapshot = nil
+            guard session.history.contains(where: { $0.id == id }) else {
+                session.message = "提醒对应的快照未保存或已过期。"
+                return
+            }
+            resetFilters()
+            selection = [id]
+            anchor = id
+        }
+        .onChange(of: session.backups.first?.id) { _, _ in
+            if session.demo { network.alerts.schedule() }
+        }
         .onChange(of: search) { _, _ in showSnapshot = false }
         .onChange(of: category) { _, _ in showSnapshot = false }
         .background {
@@ -149,20 +164,15 @@ struct Dashboard: View {
                 if session.timed { await session.capture() }
             }
         }
-        .task {
-            while !Task.isCancelled {
-                do { try await Task.sleep(for: .seconds(3600)) } catch { return }
-                session.refresh()
-            }
-        }
         .alert(session.demo ? "清空演示数据？" : "清空所有本地历史？", isPresented: $clearing) {
             Button("取消", role: .cancel) {}
             Button("清空", role: .destructive) {
-                session.clear()
+                guard session.clear() else { return }
+                network.alerts.clear()
                 resetFilters()
             }
         } message: {
-            Text(session.demo ? "重新打开演示模式即可恢复示例数据。" : "重要快照和恢复备份也会删除，定时采集将关闭。此操作无法撤销。")
+            Text(session.demo ? "重新打开演示模式即可恢复示例数据。" : "重要快照、恢复备份和网络提醒也会删除，定时采集和变更提醒将关闭。此操作无法撤销。")
         }
         .sheet(isPresented: $showBackups) { BackupList(session: session) }
         .onAppear { network.install(openWindow) }
@@ -171,6 +181,7 @@ struct Dashboard: View {
             switch tool {
             case .diagnostics: DiagnosticsSheet(session: session, controller: network.controller)
             case .scenes(let id): ScenesSheet(network: network, selected: id)
+            case .alerts: NetworkAlertsSheet(network: network)
             }
         }
     }
@@ -292,7 +303,8 @@ struct Dashboard: View {
     }
 
     private var timerSwitch: some View {
-        Toggle("每 5 分钟采集", isOn: $session.timed)
+        @Bindable var session = network.session
+        return Toggle("每 5 分钟采集", isOn: $session.timed)
             .toggleStyle(.switch).controlSize(.small)
             .disabled(session.store == nil).help("仅在本次运行期间采集")
     }
@@ -322,6 +334,14 @@ struct Dashboard: View {
         .help("应用网络规则中心 · 查看连接和调整应用策略")
     }
 
+    private var alertButton: some View {
+        Button { network.tool = .alerts } label: {
+            NetworkAlertLabel(alerts: network.alerts)
+        }
+        .keyboardShortcut("a", modifiers: [.command, .shift])
+        .help("网络配置变更提醒 · ⇧⌘A")
+    }
+
     private var historyMenu: some View {
         Menu {
             Text("普通快照与备份保留 30 天")
@@ -339,6 +359,7 @@ struct Dashboard: View {
             Divider()
             HStack(spacing: 12) { networkTools }
                 .frame(maxWidth: .infinity).padding(.top, 12)
+            alertButton.buttonStyle(.borderless).padding(.top, 10)
             HStack(spacing: 8) {
                 timerSwitch
                 Spacer(minLength: 0)

@@ -46,7 +46,8 @@ struct ScriptFile: Sendable {
 
     private func check(_ data: Data) throws {
         guard data.count <= Self.limit else { throw ClashError.file }
-        guard data == Self.original || data.starts(with: "// MacRewind v1 ".utf8) else { throw ClashError.customScript }
+        guard data == Self.original || data.starts(with: "// MacRewind v1 ".utf8)
+                || data.starts(with: "// MacRewind v2 ".utf8) else { throw ClashError.customScript }
     }
 
     func read() throws -> Data {

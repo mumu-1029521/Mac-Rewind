@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 import AppNetwork
 import ClashControl
 
@@ -34,6 +35,7 @@ struct ConnectionsSheet: View {
     private struct RouteEditor: Identifiable {
         let target: ClashTarget
         let group: String?
+        var domains = false
         var id: String { target.id }
     }
 
@@ -241,15 +243,31 @@ struct ConnectionsSheet: View {
                         .textSelection(.enabled)
                 }
                 Spacer()
+                Menu {
+                    ForEach(Array(Set(targets.values)).sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending },
+                            id: \.self) { app in
+                        Button(app.name) { routing = RouteEditor(target: app, group: nil, domains: true) }
+                    }
+                    if !demo {
+                        Divider()
+                        Button("选择其他应用…", action: chooseDomainApp)
+                    }
+                } label: {
+                    Label("域名分流", systemImage: "globe")
+                }.fixedSize().disabled(switching)
                 Button("完成") { dismiss() }.keyboardShortcut(.cancelAction).disabled(switching)
             }.padding(.horizontal, 20).frame(height: 52)
         }
         .frame(width: 980, height: 600)
         .interactiveDismissDisabled(switching)
         .sheet(item: $routing, onDismiss: { refreshID += 1 }) { editor in
-            ClashSheet(target: editor.target, demo: demo, controller: clash,
-                       applications: editor.group == nil ? Array(targets.values) : [editor.target],
-                       requestedGroup: editor.group)
+            if editor.domains {
+                DomainSheet(target: editor.target, demo: demo, controller: clash)
+            } else {
+                ClashSheet(target: editor.target, demo: demo, controller: clash,
+                           applications: editor.group == nil ? Array(targets.values) : [editor.target],
+                           requestedGroup: editor.group)
+            }
         }
         .alert(item: $pending) { action in
             switch action {
@@ -277,6 +295,20 @@ struct ConnectionsSheet: View {
         .background {
             Button("搜索连接") { searching = true }.keyboardShortcut("f").hidden()
         }
+    }
+
+    private func chooseDomainApp() {
+        guard !demo else { return }
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.applicationBundle]
+        panel.directoryURL = URL(fileURLWithPath: "/Applications")
+        panel.prompt = "选择应用"
+        guard panel.runModal() == .OK, let url = panel.url?.resolvingSymlinksInPath() else { return }
+        guard let id = Bundle(url: url)?.bundleIdentifier, let target = ClashTarget(id: id, path: url.path) else {
+            notice = "无法为此应用设置分流，请检查应用标识和安装路径。"
+            return
+        }
+        routing = RouteEditor(target: target, group: nil, domains: true)
     }
 
     private func quickPanel(_ visible: [Result]) -> some View {
@@ -317,6 +349,10 @@ struct ConnectionsSheet: View {
                 } label: {
                     Label("网络场景", systemImage: "square.stack.3d.up")
                 }.fixedSize()
+                Spacer()
+                Button { network.openTool(.alerts) } label: {
+                    NetworkAlertLabel(alerts: network.alerts)
+                }
             }.disabled(switching || pending != nil || network.presented || network.tool != nil)
             if case let .policy(change) = pending {
                 Text("仅切换「\(change.selection.target.name)」？").font(.headline)
@@ -484,6 +520,8 @@ struct ConnectionsSheet: View {
                         } label: {
                             Label(pinned ? "取消置顶" : "置顶到菜单栏", systemImage: pinned ? "star.fill" : "star")
                         }.controlSize(.small)
+                        Button("域名分流…") { routing = RouteEditor(target: app, group: nil, domains: true) }
+                            .disabled(switching).controlSize(.small)
                         Button("重新连接…") { Task { await previewReconnect(app) } }
                             .disabled(switching || reading).controlSize(.small)
                     }
@@ -587,6 +625,7 @@ struct ConnectionsSheet: View {
             if compact {
                 Button("在规则中心查看…") { network.openCenter(app) }
             } else {
+                Button("域名分流…") { routing = RouteEditor(target: app, group: nil, domains: true) }
                 Button("重新连接…") { Task { await previewReconnect(app) } }
                 Button(state == nil ? "设置独立分流…" : "更多节点与设置…") {
                     routing = RouteEditor(target: app, group: nil)
@@ -595,7 +634,7 @@ struct ConnectionsSheet: View {
         } label: {
             Text(state.map { policy($0.current) } ?? "选择分组…").lineLimit(1)
         }.frame(width: 160).disabled(switching || reading)
-            .help("只修改当前应用，已建立的连接保留原路径")
+            .help("设置应用默认策略或域名分流。域名规则优先，已有连接保留原路径。")
     }
 
     private func routeChoice(_ name: String, state: ClashSelection) -> some View {

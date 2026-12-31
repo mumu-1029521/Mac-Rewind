@@ -122,31 +122,26 @@ package struct ClashTraffic: Decodable, Sendable {
 extension ClashTraffic {
     private init() {}
 
-    static func sample(_ selections: [ClashTarget: ClashSelection]) -> Self {
+    static func sample(_ selections: [ClashTarget: ClashSelection], domains: [ClashTarget: [DomainRule]] = [:]) -> Self {
         var traffic = Self()
-        func add(_ id: String, _ ip: String, _ port: Int, _ peer: String, _ peerPort: Int, _ initial: [String]) {
+        func add(_ id: String, _ ip: String, _ port: Int, _ peer: String, _ peerPort: Int, index: Int = 0) {
             let selection = selections.first { $0.key.id == id }?.value
-            let chain: [String]
-            switch selection?.current ?? "PASS" {
-            case "PASS": chain = initial
-            case "节点选择": chain = ["示例 · 东京", "自动选择", "节点选择"]
-            case "影音服务": chain = ["示例 · 新加坡", "影音服务"]
-            case "自动选择": chain = ["示例 · 东京", "自动选择"]
-            case let node: chain = [node]
-            }
-            guard let source = Endpoint(ip, port), let route = ClashRoute(chain) else { return }
+            let samples = DomainActivity.sample(appID: id, fallback: selection?.current ?? "PASS",
+                                                rules: selection.flatMap { domains[$0.target] } ?? [])
+            guard let source = Endpoint(ip, port), samples.indices.contains(index) else { return }
+            let sample = samples[index]
             if let selection {
                 let bundle = selection.target.path
                 traffic.tracked[bundle, default: []].append(TrackedConnection(
-                    id: UUID(), started: Date(), route: route,
-                    selector: selection.current == "PASS" ? nil : selection.target.group))
+                    id: UUID(), started: Date(), route: sample.route,
+                    selector: sample.selector ?? (selection.current == "PASS" ? nil : selection.target.group)))
             }
-            let flow = Flow(peer: Endpoint(peer, peerPort), destinationPort: nil, bundle: selection?.target.path, route: route)
+            let flow = Flow(peer: Endpoint(peer, peerPort), destinationPort: nil, bundle: selection?.target.path, route: sample.route)
             traffic.index[Key(network: "TCP", source: source)] = [flow]
         }
-        add("org.example.app101", "127.0.0.1", 58230, "127.0.0.1", 7890, ["示例 · 东京", "自动选择", "节点选择"])
-        add("org.example.app101", "2001:db8:10::2", 50630, "2001:db8:10::42", 443, ["示例 · 新加坡", "影音服务"])
-        add("org.example.app103", "192.0.2.8", 52349, "198.51.100.28", 1080, ["示例 · 东京", "自动选择"])
+        add("org.example.app101", "127.0.0.1", 58230, "127.0.0.1", 7890)
+        add("org.example.app101", "2001:db8:10::2", 50630, "2001:db8:10::42", 443, index: 1)
+        add("org.example.app103", "192.0.2.8", 52349, "198.51.100.28", 1080)
         return traffic
     }
 }

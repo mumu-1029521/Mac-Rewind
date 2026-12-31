@@ -13,6 +13,7 @@ final class Session {
     private(set) var busy = false
     private(set) var engine: RestoreEngine?
     private(set) var simulated: MemoryProxy?
+    private var simulatedDNS: [String]?
     private(set) var backups: [Backup] = []
     var message = ""
     var timed = false
@@ -41,18 +42,37 @@ final class Session {
         } catch { message = "历史库不可用，请检查目录权限。已停止写入。" }
     }
 
-    func capture() async {
-        guard let store, !busy else { return }
+    func demoItems() -> [Item] {
+        (history.first?.snapshot.items ?? Sample.history()[0].items).map { item in
+            if case .dns = item.value, let simulatedDNS { return Item(item.key, item.name, .dns(simulatedDNS)) }
+            guard case .proxy = item.value, let live = try? simulated?.read(item.key) else { return item }
+            return Item(item.key, item.name, .proxy(live))
+        }
+    }
+
+    func simulateNetworkChange(_ categories: Set<RewindCore.Category>) {
+        guard demo, let simulated else { return }
+        if categories.contains(.proxy), let current = try? simulated.read(Sample.serviceID) {
+            let endpoint = Endpoint(true, "relay.example", current.https.port == 8443 ? 9443 : 8443)
+            let target = Proxy(http: current.http, https: endpoint, access: .plain)
+            try? simulated.apply(Sample.serviceID, expected: current, target: target)
+        }
+        if categories.contains(.dns) {
+            let dns = demoItems().first { $0.value.category == .dns }?.value
+            simulatedDNS = dns == .dns(["192.0.2.53"]) ? ["192.0.2.1"] : ["192.0.2.53"]
+        }
+    }
+
+    @discardableResult
+    func capture(background: Bool = false) async -> Snapshot? {
+        guard let store, !busy else { return nil }
         busy = true
         defer { busy = false }
         do {
             var skipped = 0
             let items: [Item]
             if demo {
-                items = (history.first?.snapshot.items ?? Sample.history()[0].items).map { item in
-                    guard case .proxy = item.value, let live = try? simulated?.read(item.key) else { return item }
-                    return Item(item.key, item.name, .proxy(live))
-                }
+                items = demoItems()
             } else {
                 let collected = try await Task.detached(priority: .userInitiated) {
                     try SystemCollector.collect()
@@ -60,14 +80,20 @@ final class Session {
                 items = collected.items
                 skipped = collected.skippedApps
             }
+            if background && Task.isCancelled { return nil }
             try store.prune()
             let added = try store.record(Snapshot(items: items))
             history = try store.entries()
             backups = try store.backups()
+            if background { return history.first?.snapshot }
             let result = added ? (history.count == 1 ? "已创建基线" : "已记录新快照") : "未发现变化，未写入"
             let hint = skipped == 0 ? "" : " · 跳过 \(skipped) 个重复或无可用元数据的应用"
             message = Date().formatted(date: .omitted, time: .standard) + "  " + result + hint
-        } catch { message = "采集或保存失败，请检查目录和系统读取权限。" }
+            return history.first?.snapshot
+        } catch {
+            if !background { message = "采集或保存失败，请检查目录和系统读取权限。" }
+            return nil
+        }
     }
 
     func refresh() {
@@ -87,14 +113,22 @@ final class Session {
         } catch { message = "未能更新重要标记。" }
     }
 
-    func clear() {
-        guard let store, !busy else { return }
-        timed = false
+    @discardableResult
+    func clear() -> Bool {
+        guard let store, !busy else {
+            message = "当前无法清空历史，请在采集完成后重试。"
+            return false
+        }
         do {
             try store.clear()
+            timed = false
             history = []
             backups = []
-            message = "历史已清空，定时采集已关闭"
-        } catch { message = "清空失败，请检查本地数据库。" }
+            message = "历史已清空，定时采集和变更提醒已关闭"
+            return true
+        } catch {
+            message = "清空失败，请检查本地数据库。"
+            return false
+        }
     }
 }
